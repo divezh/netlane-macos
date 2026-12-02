@@ -32,6 +32,7 @@ lipo -create "${BIN[0]}/Netlane" "${BIN[1]}/Netlane" -output "$APP/Contents/MacO
 lipo -create "${BIN[0]}/NetlaneHelper" "${BIN[1]}/NetlaneHelper" -output "$APP/Contents/Resources/NetlaneHelper"
 cp scripts/install-helper.sh scripts/uninstall-helper.sh "$APP/Contents/Resources/"
 cp LICENSE THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/"
+cp -R assets/sidebar-icons "$APP/Contents/Resources/"
 sed "s/@VERSION@/$VERSION/g" packaging/Info.plist > "$APP/Contents/Info.plist"
 
 cp "$ENGINE" "$APP/Contents/Resources/engine/trusttunnel_client"

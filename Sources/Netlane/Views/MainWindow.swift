@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import NetlaneCore
 
@@ -53,16 +54,30 @@ struct MainWindow: View {
 
 struct Sidebar: View {
     @EnvironmentObject var model: AppModel
+    private static let icons = Dictionary(uniqueKeysWithValues: Page.allCases.compactMap { page -> (Page, NSImage)? in
+        guard let url = Bundle.main.url(forResource: page.rawValue, withExtension: "png", subdirectory: "sidebar-icons"),
+              let image = NSImage(contentsOf: url) else { return nil }
+        return (page, image)
+    })
+
+    @ViewBuilder
+    private func icon(for page: Page) -> some View {
+        if let image = Self.icons[page] {
+            Image(nsImage: image).renderingMode(.template).resizable().frame(width: 20, height: 20)
+        } else {
+            Image(systemName: page.symbol).font(.system(size: 14))
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             ForEach(Page.allCases) { page in
                 Button(action: { model.page = page }) {
                     HStack(spacing: 12) {
-                        Image(systemName: page.symbol)
-                            .font(.system(size: 14))
+                        icon(for: page)
                             .foregroundColor(model.page == page ? Theme.accent : Theme.faint)
                             .frame(width: 20)
+                            .accessibilityHidden(true)
                         Text(page.title).font(.system(size: 14)).foregroundColor(model.page == page ? Theme.ink : Theme.muted)
                         Spacer()
                     }
