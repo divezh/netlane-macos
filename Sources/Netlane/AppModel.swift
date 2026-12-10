@@ -78,18 +78,19 @@ final class AppModel: ObservableObject {
     }
     /// Second tunnels of the session (panel server routes) and the ones already reported down.
     private var attemptRoutes: SessionRoutes?
-    private var routesDown = Set<Int>()
+    @Published private(set) var routesDown = Set<Int>()
     var settingsPending: Bool {
         guard view == .connected, let profile = try? state.sessionProfile() else { return false }
         return attemptRouting != nil && (attemptRouting != profile.routing || attemptDNS != profile.dnsServers || attemptRoutes != profile.routes)
     }
-    static func routeDownText(_ name: String) -> String {
-        "Маршрут через «" + name + "» недоступен: его сайты и программы не работают, пока сервер не ответит."
+    /// Shown under the status while connected and a route server is down; clears when the route is back.
+    var routeNote: String? {
+        guard view == .connected, let routes = attemptRoutes?.via else { return nil }
+        return RouteNotice.note(names: routes.map(\.title), down: routesDown)
     }
     private func routeDown(_ index: Int) {
         guard let routes = attemptRoutes?.via, index >= 0, index < routes.count, routesDown.insert(index).inserted else { return }
-        let text = AppModel.routeDownText(routes[index].title)
-        say(text)
+        let text = RouteNotice.text(routes[index].title)
         guard Bundle.main.bundleIdentifier != nil else { return }
         let center = UNUserNotificationCenter.current()
         center.requestAuthorization(options: [.alert]) { granted, _ in

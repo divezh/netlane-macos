@@ -60,6 +60,12 @@ private struct StatusBlock: View {
                 .font(.system(size: 12)).foregroundColor(model.view == .error ? Theme.danger : Theme.muted)
                 .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 8)
+            if let note = model.routeNote {
+                Text(note)
+                    .font(.system(size: 12)).foregroundColor(Theme.warning)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 6)
+            }
             Button(action: { model.toggle() }) { Text(buttonTitle) }
                 .buttonStyle(PrimaryButtonStyle(fill: stopping ? Theme.stop : Theme.accent, ink: stopping ? .white : Theme.accentInk))
                 .disabled(model.view == .disconnecting)

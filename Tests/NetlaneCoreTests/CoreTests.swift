@@ -643,3 +643,14 @@ final class RouteWatchTests: XCTestCase {
         XCTAssertEqual(events.all.count, 3, "a stopped session reports nothing")
     }
 }
+
+final class RouteNoticeTests: XCTestCase {
+    func testNoteStaysForTheFirstDownRouteAndClears() {
+        let names = ["Москва", "Польша"]
+        XCTAssertNil(RouteNotice.note(names: names, down: []))
+        XCTAssertEqual(RouteNotice.note(names: names, down: [1]), RouteNotice.text("Польша"))
+        XCTAssertEqual(RouteNotice.note(names: names, down: [1, 0]), RouteNotice.text("Москва"))
+        XCTAssertNil(RouteNotice.note(names: names, down: [5]))
+        XCTAssertTrue(RouteNotice.text("Польша").contains("«Польша»"))
+    }
+}

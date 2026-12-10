@@ -179,3 +179,16 @@ public final class RouteWatch: @unchecked Sendable {
     /// The session ends: a pending check reports nothing.
     public func stop() { lock.lock(); waiting = 0; lock.unlock() }
 }
+
+/// The line under the status while route servers are down: stays until the route is back, unlike a notice.
+public enum RouteNotice {
+    public static func text(_ name: String) -> String {
+        "Маршрут через «" + name + "» недоступен: его сайты и программы не работают, пока сервер не ответит."
+    }
+
+    /// The first route that is down (by order in the session), or nil when all are up.
+    public static func note(names: [String], down: Set<Int>) -> String? {
+        guard let index = down.filter({ $0 >= 0 && $0 < names.count }).min() else { return nil }
+        return text(names[index])
+    }
+}
