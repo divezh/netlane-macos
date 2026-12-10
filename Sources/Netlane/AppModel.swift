@@ -76,9 +76,29 @@ final class AppModel: ObservableObject {
     private func recordAttempt(_ outcome: String) {
         if let id = attemptServer { lastAttempt[id] = attemptPath + " · " + outcome }
     }
+    /// Second tunnels of the session (panel server routes) and the ones already reported down.
+    private var attemptRoutes: SessionRoutes?
+    @Published private(set) var routesDown = Set<Int>()
     var settingsPending: Bool {
         guard view == .connected, let profile = try? state.sessionProfile() else { return false }
-        return attemptRouting != nil && (attemptRouting != profile.routing || attemptDNS != profile.dnsServers)
+        return attemptRouting != nil && (attemptRouting != profile.routing || attemptDNS != profile.dnsServers || attemptRoutes != profile.routes)
+    }
+    /// Shown under the status while connected and a route server is down; clears when the route is back.
+    var routeNote: String? {
+        guard view == .connected, let routes = attemptRoutes?.via else { return nil }
+        return RouteNotice.note(names: routes.map(\.title), down: routesDown)
+    }
+    private func routeDown(_ index: Int) {
+        guard let routes = attemptRoutes?.via, index >= 0, index < routes.count, routesDown.insert(index).inserted else { return }
+        let text = RouteNotice.text(routes[index].title)
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Netlane"; content.body = text
+            center.add(UNNotificationRequest(identifier: "route-\(index)", content: content, trigger: nil))
+        }
     }
     func applyNetworkSettings() {
         guard settingsPending else { return }
@@ -240,6 +260,8 @@ final class AppModel: ObservableObject {
         attemptServer = server.id
         attemptRouting = profile.routing
         attemptDNS = profile.dnsServers
+        attemptRoutes = profile.routes
+        routesDown = []
         attemptPath = (triedFallback && fallbackServerId == server.id ? "HTTP/3 не подключился → " : "") + Server.transportTitle(profile.transport)
         view = .connecting; errorText = nil; sawFailure = false; accessDenied = false; wantStop = false; restartAfterStop = false
         Task {
@@ -318,6 +340,8 @@ final class AppModel: ObservableObject {
             case .stopFailed: say("Движок ещё завершает работу. Дождитесь отключения.")
             case .busy: errorText = "Помощник уже занят другой сессией VPN. Подождите несколько секунд и повторите."; sawFailure = true
             case .helperError: errorText = detail ?? "Помощник сообщил об ошибке."; sawFailure = true
+            case .routeError: if let index = Int(detail ?? "") { routeDown(index) }
+            case .routeConnected: if let index = Int(detail ?? "") { routesDown.remove(index) }
             case .stopped, .upgraded: break
             }
         default: break

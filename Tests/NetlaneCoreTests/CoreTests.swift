@@ -518,3 +518,139 @@ final class CoexistenceTests: XCTestCase {
         XCTAssertTrue(try state.sessionProfile().engineConfig().contains("\"224.0.0.0/3\", \"198.51.100.0/24\", \"203.0.113.5/32\"]"))
     }
 }
+
+/// Panel server routes: sites and macOS programs through a chosen server of the subscription (patch 0006).
+final class ServerRouteTests: XCTestCase {
+    let servers = feed([["main", "Main", "NL", link(host: "203.0.113.10", password: "password-12345")], ["node-b", "Node B", "DE", link(host: "198.51.100.20", password: "password-67890")]])
+    func settings(_ routes: String) -> String {
+        with(servers, "client_settings", #"{"version":1,"revision":4,"rule_sets":[],"server_routes":"# + routes + "}")
+    }
+    let routes = #"[{"server":"node-b","destinations":["*.Video.Example","203.0.113.0/24"],"applications":["Telegram.exe"],"macos_applications":[" Telegram ","Google Chrome"]},{"server":"main","destinations":["bank.example"],"macos_applications":["Work"]},{"server":"main-win","applications":["Only.exe"]}]"#
+
+    func connected(to remote: String) throws -> (ClientState, Profile) {
+        var state = ClientState()
+        let sub = try state.addSubscription("https://ams.example.com/abcdefghijklmnopqrstuvwxyz/sub/routes")
+        try state.applyFeed(sub.id, try SubscriptionFeed.parse(settings(routes)), connectedServerId: nil)
+        try state.selectServer(state.servers.first { $0.remoteId == remote }!.id)
+        return (state, try state.sessionProfile())
+    }
+
+    func testFeed() throws {
+        let parsed = try SubscriptionFeed.parse(settings(routes))
+        XCTAssertEqual(parsed.routes.count, 2, "a route with Windows programs only is nothing for a Mac")
+        XCTAssertEqual(parsed.routes[0].destinations, ["*.video.example", "203.0.113.0/24"])
+        XCTAssertEqual(parsed.routes[0].macApplications, ["Telegram", "Google Chrome"])
+        XCTAssertEqual(try SubscriptionFeed.parse(servers).routes, [])
+        XCTAssertEqual(try SubscriptionFeed.parse(settings("null")).routes, [])
+        for bad in [#"[{"server":"bad id","destinations":["a.example"]}]"#, #"[{"server":"node-b","destinations":["bad domain"]}]"#,
+                    #"[{"server":"node-b","macos_applications":["/Applications/Telegram.app"]}]"#, #"[{"server":"node-b","macos_applications":["A","a"]}]"#,
+                    #"[{"server":"node-b","destinations":["a.example"]},{"server":"node-b","destinations":["b.example"]}]"#, #"{"server":"node-b"}"#] {
+            XCTAssertThrowsError(try SubscriptionFeed.parse(settings(bad)), bad)
+        }
+    }
+
+    func testSessionOnMain() throws {
+        let (state, profile) = try connected(to: "main")
+        let routes = try XCTUnwrap(profile.routes)
+        XCTAssertEqual(routes.vpnDestinations, ["bank.example"])
+        XCTAssertEqual(routes.vpnApplications, ["Work"])
+        XCTAssertEqual(routes.via.count, 1)
+        XCTAssertEqual(routes.via[0].title, "Node B")
+        XCTAssertEqual(routes.via[0].server.address, "198.51.100.20:443")
+        XCTAssertEqual(routes.via[0].applications, ["Telegram", "Google Chrome"])
+        XCTAssertTrue(state.subscriptions[0].managedRoutes?.count == 2)
+
+        XCTAssertThrowsError(try profile.engineConfig(), "the helper must prepare the proxies first")
+        let proxy = ViaProxy(port: 20001)
+        XCTAssertGreaterThanOrEqual(proxy.password.count, 24)
+        XCTAssertNotEqual(proxy.password, ViaProxy(port: 20001).password)
+        let main = try profile.engineConfig(viaProxies: [proxy], viaEndpoints: ["198.51.100.20"])
+        XCTAssertTrue(main.contains("[[via]]\nsocks = \"127.0.0.1:20001\"\nusername = \"netlane\"\npassword = \"\(proxy.password)\"\ndestinations = [\"*.video.example\", \"203.0.113.0/24\"]\napplications = [\"Telegram\", \"Google Chrome\"]\n"), main)
+        XCTAssertTrue(main.contains("\"198.51.100.20/32\"]"), "the route server stays out of the tunnel")
+        XCTAssertTrue(main.contains("process_name = \"Work\"\naction = \"vpn\""), "own route programs go through the tunnel")
+        XCTAssertTrue(main.contains("exclusions = []"), "general mode: own route sites stay in the tunnel")
+
+        let second = try routes.via[0].engineConfig(proxy)
+        XCTAssertTrue(second.contains("[listener.socks]\naddress = \"127.0.0.1:20001\"\nusername = \"netlane\"\npassword = "))
+        XCTAssertTrue(second.contains("killswitch_enabled = false") && second.contains("addresses = [\"198.51.100.20:443\"]") && !second.contains("[listener.tun]"))
+        XCTAssertTrue(Profile.mask(second).split(separator: "\n").filter { $0.hasPrefix("password") }.allSatisfy { $0 == "password = \"***\"" })
+
+        // Through a SOCKS listener the engine cannot see programs: their part of the route is left out.
+        let socks = try profile.engineConfig(socksPort: 18090, viaProxies: [proxy])
+        XCTAssertTrue(socks.contains("[[via]]") && !socks.contains("applications = [\"Telegram\""))
+    }
+
+    func testSelectiveAndGeneralMerge() throws {
+        var (_, profile) = try connected(to: "main")
+        profile.routing = Routing(mode: "selective", destinations: ["news.example"])
+        XCTAssertTrue(try profile.engineConfig(viaProxies: [ViaProxy(port: 20002)]).contains("exclusions = [\"news.example\", \"bank.example\"]"))
+        profile.routing = Routing(mode: "general", destinations: ["bank.example", "local.example"], applications: [AppRule(name: "Work.exe", action: "direct")])
+        let config = try profile.engineConfig(viaProxies: [ViaProxy(port: 20002)])
+        XCTAssertTrue(config.contains("exclusions = [\"local.example\"]"))
+        XCTAssertTrue(config.contains("process_name = \"Work\"\naction = \"vpn\"") && !config.contains("action = \"direct\""), "the panel route wins over the set")
+    }
+
+    func testOnNodeBAndAbsentServer() throws {
+        let (_, profile) = try connected(to: "node-b")
+        XCTAssertEqual(profile.routes?.vpnDestinations, ["*.video.example", "203.0.113.0/24"])
+        XCTAssertEqual(profile.routes?.via.first?.server.address, "203.0.113.10:443")
+        XCTAssertEqual(profile.routes?.via.first?.destinations, ["bank.example"])
+
+        var state = ClientState()
+        let sub = try state.addSubscription("https://ams.example.com/abcdefghijklmnopqrstuvwxyz/sub/routes")
+        let onlyMain = feed([["main", "Main", "NL", link(host: "203.0.113.10", password: "password-12345")]])
+        try state.applyFeed(sub.id, try SubscriptionFeed.parse(with(onlyMain, "client_settings", #"{"version":1,"revision":4,"rule_sets":[],"server_routes":"# + routes + "}")), connectedServerId: nil)
+        try state.selectServer(state.servers[0].id)
+        XCTAssertEqual(try state.sessionProfile().routes?.via.count, 0, "a route to an absent server is skipped")
+    }
+
+    func testRoutesReachTheHelper() throws {
+        let (_, profile) = try connected(to: "main")
+        let line = HelperProtocol.encode(.start(profile))
+        guard case .start(let decoded)? = HelperProtocol.decode(line) else { return XCTFail("start must decode") }
+        XCTAssertEqual(decoded.routes, profile.routes)
+        // An older app sends no routes at all.
+        var plain = profile; plain.routes = nil
+        guard case .start(let older)? = HelperProtocol.decode(HelperProtocol.encode(.start(plain))) else { return XCTFail("old start must decode") }
+        XCTAssertNil(older.routes)
+        XCTAssertEqual(HelperProtocol.decode(HelperProtocol.encode(.event(.routeError, detail: "0"))), .event(.routeError, detail: "0"))
+        // Ten routes of 256 sites fit in one request.
+        var big = profile
+        big.routes?.via = (0..<10).map { i in ViaRoute(name: "N\(i)", server: profile.routes!.via[0].server, destinations: (0..<256).map { "site\($0)-\(i).example-long-domain-name.com" }) }
+        XCTAssertNotNil(HelperProtocol.decode(HelperProtocol.encode(.start(big))))
+    }
+}
+
+final class RouteWatchTests: XCTestCase {
+    final class Events: @unchecked Sendable {
+        private let lock = NSLock(); private var list: [String] = []
+        func add(_ e: String) { lock.lock(); list.append(e); lock.unlock() }
+        var all: [String] { lock.lock(); defer { lock.unlock() }; return list }
+    }
+    let recovery = "10.12.2026 23:45:00.128462 INFO  [1] TRUSTTUNNEL_CLIENT_APP operator (): Waiting recovery: to next=1000ms error=1 Health check has timed out"
+    let connected = "10.12.2026 23:45:02.727863 INFO  [1] TRUSTTUNNEL_CLIENT_APP operator (): Successfully connected to endpoint"
+
+    func testBlipAndOutage() {
+        let events = Events()
+        let watch = RouteWatch(index: 2, grace: 0.3) { event, detail in events.add(event.rawValue + ":" + detail) }
+        watch.line(recovery); Thread.sleep(forTimeInterval: 0.1); watch.line(connected); Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertEqual(events.all, ["ROUTE_CONNECTED:2"], "a short blip raises no notice")
+        watch.line(recovery); watch.line(recovery); Thread.sleep(forTimeInterval: 0.7)
+        XCTAssertEqual(events.all, ["ROUTE_CONNECTED:2", "ROUTE_ERROR:2"], "a longer outage is reported once")
+        watch.line("10.12.2026 23:46:05.000000 ERROR [1] TRUSTTUNNEL_CLIENT_APP connect: Error: 5 Authorization Required")
+        XCTAssertEqual(events.all.last, "ROUTE_ERROR:2")
+        watch.line(recovery); watch.stop(); Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertEqual(events.all.count, 3, "a stopped session reports nothing")
+    }
+}
+
+final class RouteNoticeTests: XCTestCase {
+    func testNoteStaysForTheFirstDownRouteAndClears() {
+        let names = ["Москва", "Польша"]
+        XCTAssertNil(RouteNotice.note(names: names, down: []))
+        XCTAssertEqual(RouteNotice.note(names: names, down: [1]), RouteNotice.text("Польша"))
+        XCTAssertEqual(RouteNotice.note(names: names, down: [1, 0]), RouteNotice.text("Москва"))
+        XCTAssertNil(RouteNotice.note(names: names, down: [5]))
+        XCTAssertTrue(RouteNotice.text("Польша").contains("«Польша»"))
+    }
+}

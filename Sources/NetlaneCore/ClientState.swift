@@ -203,8 +203,30 @@ public struct ClientState: Codable, Equatable, Sendable {
         profile.killSwitch = killSwitch
         profile.antiDpi = antiDpi
         profile.bypassNetworks = subscription(of: server)?.managedBypass ?? []
+        let routes = sessionRoutes(server)
+        profile.routes = routes.isEmpty ? nil : routes
         try profile.validate()
         return profile
+    }
+
+    /// The panel's routes for a session on this server: its own route joins the main tunnel, the others
+    /// get a second tunnel to their server. A route to a server that is not in the list (off line, or out
+    /// of the user's group) is skipped: its traffic follows the rule set.
+    public func sessionRoutes(_ server: Server) -> SessionRoutes {
+        var result = SessionRoutes()
+        guard let source = subscription(of: server), let routes = source.managedRoutes, let mine = server.remoteId else { return result }
+        for route in routes {
+            if route.server == mine {
+                result.vpnDestinations += route.destinations
+                result.vpnApplications += route.macApplications
+                continue
+            }
+            guard let target = servers.first(where: { $0.subscriptionId == source.id && $0.remoteId == route.server && !$0.orphaned }) else { continue }
+            var endpoint = target.toProfile()
+            endpoint.antiDpi = antiDpi
+            result.via.append(ViaRoute(name: target.name, server: endpoint, destinations: route.destinations, applications: route.macApplications))
+        }
+        return result
     }
 
     // MARK: Servers

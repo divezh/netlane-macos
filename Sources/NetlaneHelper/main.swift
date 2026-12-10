@@ -161,6 +161,68 @@ func tunnelInterfaces() -> Set<String> {
     return names
 }
 
+// MARK: Route engines (panel server routes)
+
+#if canImport(Darwin)
+let streamSocket = SOCK_STREAM
+#else
+let streamSocket = Int32(SOCK_STREAM.rawValue)
+#endif
+
+/// A loopback TCP port that is free right now; the route engine binds it a moment later.
+func freeLoopbackPort() throws -> Int {
+    let fd = socket(AF_INET, streamSocket, 0)
+    guard fd >= 0 else { throw FormatError("Не удалось выбрать порт для маршрута.") }
+    defer { close(fd) }
+    var address = sockaddr_in()
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = in_addr_t(0x7f00_0001).bigEndian
+    address.sin_port = 0
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let bound = withUnsafeMutablePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, length) == 0 && getsockname(fd, $0, &length) == 0 }
+    }
+    guard bound else { throw FormatError("Не удалось выбрать порт для маршрута.") }
+    return Int(UInt16(bigEndian: address.sin_port))
+}
+
+/// IPv4 addresses the route engine dials for its server: the literal, or what the system resolves now.
+func endpointAddresses(_ host: String) -> [String] {
+    var literal = in_addr()
+    if inet_pton(AF_INET, host, &literal) == 1 { return host.hasPrefix("127.") ? [] : [host] }
+    if host.contains(":") { return [] }   // IPv6 literal: the tunnel takes no IPv6 endpoints
+    var hints = addrinfo()
+    hints.ai_family = AF_INET
+    hints.ai_socktype = streamSocket
+    var list: UnsafeMutablePointer<addrinfo>?
+    guard getaddrinfo(host, nil, &hints, &list) == 0 else { return [] }
+    defer { freeaddrinfo(list) }
+    var result: [String] = []
+    var item = list
+    while let current = item {
+        if let raw = current.pointee.ai_addr, current.pointee.ai_family == AF_INET {
+            var address = raw.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            if inet_ntop(AF_INET, &address, &text, socklen_t(INET_ADDRSTRLEN)) != nil {
+                let value = String(cString: text)
+                if !value.hasPrefix("127."), !result.contains(value) { result.append(value) }
+            }
+        }
+        item = current.pointee.ai_next
+    }
+    return result
+}
+
+/// One route engine of the session: its process and where its config lies.
+final class RouteEngine {
+    let index: Int
+    let title: String
+    let configPath: String
+    let process = Process()
+    var health: RouteWatch?
+    init(index: Int, title: String, configPath: String) { self.index = index; self.title = title; self.configPath = configPath }
+}
+
 // MARK: The engine session
 
 final class Session {
@@ -178,6 +240,7 @@ final class Session {
     private var sawError = false
     private var tunnelSent = false
     private var before = Set<String>()
+    private var routeEngines: [RouteEngine] = []
     private var configPath: String { options.runDirectory + "/session.toml" }
 
     init(options: Options, peer: Peer) { self.options = options; self.peer = peer }
@@ -197,11 +260,29 @@ final class Session {
             if !others.names.isEmpty {
                 peer.send(.log("рядом другие VPN: " + others.names.joined(separator: ", ") + "; мимо Netlane: " + (others.excluded.isEmpty ? "ничего" : others.excluded.joined(separator: " "))))
             }
-            let config = try profile.engineConfig(foreignExcluded: others.excluded)
             try FileManager.default.createDirectory(atPath: options.runDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            // Panel server routes: one more engine per route server, a SOCKS5 proxy on the loopback that the
+            // main engine hands those sites and programs to. Their endpoints stay out of the main tunnel, or
+            // their tunnels would run inside it.
+            let routes = profile.routes ?? SessionRoutes()
+            var proxies: [ViaProxy] = [], endpoints: [String] = []
+            for (index, route) in routes.via.enumerated() {
+                let proxy = ViaProxy(port: try freeLoopbackPort())
+                proxies.append(proxy)
+                let addresses = endpointAddresses(route.server.endpoint.host)
+                endpoints += addresses.filter { !endpoints.contains($0) }
+                let text = try route.engineConfig(proxy)
+                let path = options.runDirectory + "/via-\(index).toml"
+                unlink(path)
+                guard FileManager.default.createFile(atPath: path, contents: Data(text.utf8), attributes: [.posixPermissions: 0o600]) else { throw FormatError("Не удалось записать настройки маршрута.") }
+                routeEngines.append(RouteEngine(index: index, title: route.title, configPath: path))
+                peer.send(.log("маршрут \(index) «\(route.title)»: \(route.destinations.count) адресов, \(route.applications.count) программ, сервер " + (addresses.isEmpty ? "не разрешён" : addresses.joined(separator: " ")) + "\n" + Profile.mask(text)))
+            }
+            let config = try profile.engineConfig(foreignExcluded: others.excluded, viaProxies: proxies, viaEndpoints: endpoints)
             unlink(configPath)
             guard FileManager.default.createFile(atPath: configPath, contents: Data(config.utf8), attributes: [.posixPermissions: 0o600]) else { throw FormatError("Не удалось записать настройки сессии.") }
             peer.send(.log("session.toml (пароль скрыт):\n" + Profile.mask(config)))
+            try startRouteEngines()
             before = tunnelInterfaces()
             process.executableURL = URL(fileURLWithPath: options.enginePath)
             process.arguments = ["--config", configPath]
@@ -213,15 +294,71 @@ final class Session {
             Thread.detachNewThread { [self] in self.watchClient() }
             pump(output.fileHandleForReading)
             process.waitUntilExit()
+            stopRouteEngines()
             state.lock(); finished = true; let asked = stopping; state.unlock()
             peer.send(.log("движок завершился с кодом \(process.terminationStatus)"))
             peer.send(.event(asked || process.terminationStatus == 0 ? .stopped : .connectionError, detail: nil))
             if !asked && process.terminationStatus != 0 { peer.send(.event(.stopped, detail: nil)) }
         } catch {
+            stopRouteEngines()
             peer.send(.event(.helperError, detail: (error as? FormatError)?.message ?? error.localizedDescription))
             state.lock(); finished = true; state.unlock()
         }
         unlink(configPath)
+        for engine in routeEngines { unlink(engine.configPath) }
+    }
+
+    /// The route engines start first, so that their proxies listen by the time the main engine needs them.
+    private func startRouteEngines() throws {
+        for engine in routeEngines {
+            engine.process.executableURL = URL(fileURLWithPath: options.enginePath)
+            engine.process.arguments = ["--config", engine.configPath]
+            engine.process.currentDirectoryURL = URL(fileURLWithPath: options.runDirectory)
+            let output = Pipe()
+            engine.process.standardOutput = output; engine.process.standardError = output; engine.process.standardInput = FileHandle.nullDevice
+            try engine.process.run()
+            // The main session keeps running: only this route's sites wait for their server.
+            let peer = self.peer
+            let health = RouteWatch(index: engine.index) { event, detail in peer.send(.event(event, detail: detail)) }
+            engine.health = health
+            Thread.detachNewThread {
+                Session.lines(output.fileHandleForReading) { line in
+                    peer.send(.log("маршрут \(engine.index): " + line))
+                    health.line(line)
+                }
+            }
+        }
+    }
+
+    /// SIGINT to every route engine, then harder signals for one that does not exit.
+    private func stopRouteEngines() {
+        for engine in routeEngines { engine.health?.stop() }
+        let running = routeEngines.filter { $0.process.isRunning }
+        if running.isEmpty { return }
+        for engine in running { engine.process.interrupt() }
+        for second in 1...20 {
+            if running.allSatisfy({ !$0.process.isRunning }) { return }
+            Thread.sleep(forTimeInterval: 0.5)
+            if second == 12 { for engine in running where engine.process.isRunning { engine.process.terminate() } }
+        }
+        for engine in running where engine.process.isRunning { kill(engine.process.processIdentifier, SIGKILL) }
+    }
+
+    /// Lines of an engine's output, without the trailing newline.
+    static func lines(_ handle: FileHandle, _ body: (String) -> Void) {
+        var buffer = Data()
+        while true {
+            let chunk = handle.availableData
+            if chunk.isEmpty { break }
+            buffer.append(chunk)
+            while let newline = buffer.firstIndex(of: 10) {
+                let line = String(decoding: buffer[buffer.startIndex..<newline], as: UTF8.self).trimmingCharacters(in: .newlines)
+                buffer.removeSubrange(buffer.startIndex...newline)
+                if !line.isEmpty { body(line) }
+            }
+            if buffer.count > 16384 { body(String(decoding: buffer, as: UTF8.self)); buffer.removeAll() }
+        }
+        if !buffer.isEmpty { body(String(decoding: buffer, as: UTF8.self)) }
     }
 
     /// Engine output, line by line: every line goes to the app's log, some of them are events.
@@ -271,6 +408,7 @@ final class Session {
         state.unlock()
         peer.send(.event(.stopping, detail: nil))
         process.interrupt()
+        for engine in routeEngines where engine.process.isRunning { engine.process.interrupt() }
         for second in 1...30 {
             Thread.sleep(forTimeInterval: 1)
             state.lock(); let done = finished || !process.isRunning; state.unlock()

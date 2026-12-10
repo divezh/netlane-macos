@@ -21,12 +21,15 @@ public enum HelperProtocol {
     public static let installedHelper = "/Library/PrivilegedHelperTools/" + label
     public static let supportDirectory = "/Library/Application Support/Netlane"
     public static let daemonPlist = "/Library/LaunchDaemons/" + label + ".plist"
-    public static let maxLine = 65536
+    /// A start request carries the panel's routes: up to 10 × 256 sites besides the profile.
+    public static let maxLine = 512 * 1024
 
     public enum Event: String, Sendable {
         case started = "STARTED", connected = "CONNECTED", reconnecting = "RECONNECTING", killSwitch = "KILL_SWITCH_ACTIVE"
         case connectionError = "CONNECTION_ERROR", stopping = "STOPPING", stopped = "STOPPED", stopFailed = "STOP_FAILED"
         case busy = "BUSY", helperError = "HELPER_ERROR", upgraded = "UPGRADED"
+        /// A second tunnel (panel server route) came up or failed; `detail` is its index in the profile's routes.
+        case routeConnected = "ROUTE_CONNECTED", routeError = "ROUTE_ERROR"
     }
 
     public enum Message: Equatable, Sendable {

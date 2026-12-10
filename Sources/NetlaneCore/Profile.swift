@@ -17,6 +17,9 @@ public struct Profile: Codable, Equatable, Sendable {
     public var bypassNetworks: [String]?
     /// Display name from the tt:// link (tag 12); the engine does not use it.
     public var name: String?
+    /// The panel's routes through servers for this session (ClientState.sessionProfile). Optional, so
+    /// profiles of an older app still decode; a helper that knows no routes ignores them.
+    public var routes: SessionRoutes?
     public init() {}
 
     public mutating func validate() throws {
@@ -28,6 +31,7 @@ public struct Profile: Codable, Equatable, Sendable {
         try routing.validate()
         dnsServers = try DnsSettings.normalize(dnsServers)
         if let networks = bypassNetworks { bypassNetworks = try Coexistence.normalizeBypass(networks) }
+        if routes != nil { try routes!.validate() }
     }
 
     /// host, host:port, IPv4:port or [IPv6]:port — nothing else (no scheme, path, user or spaces).
@@ -175,25 +179,36 @@ public struct Profile: Codable, Equatable, Sendable {
     /// listener instead, which needs no administrator rights and is used by the tests.
     /// `foreignExcluded`: networks of other VPNs that are up now (Coexistence.detect); they and the
     /// panel's bypass networks stay out of the tunnel, and direct traffic follows the system routes.
-    public func engineConfig(socksPort: Int = 0, foreignExcluded: [String] = []) throws -> String {
+    /// `viaProxies`: the local proxies of `routes.via`, one per route in the same order (the helper starts
+    /// them); `viaEndpoints`: IPv4 addresses of those servers, kept out of the tunnel.
+    public func engineConfig(socksPort: Int = 0, foreignExcluded: [String] = [], viaProxies: [ViaProxy] = [], viaEndpoints: [String] = []) throws -> String {
         var copy = self
         try copy.validate()
         if socksPort != 0 && (socksPort < 1024 || socksPort > 65535) { throw FormatError("Неверный тестовый порт.") }
+        let routes = copy.routes ?? SessionRoutes()
+        if viaProxies.count != routes.via.count { throw FormatError("Локальные прокси маршрутов не подготовлены.") }
+        for proxy in viaProxies { try proxy.validate() }
         var endpoint = "[endpoint]\nhostname = " + Text.tomlQuote(copy.hostname) + "\naddresses = [" + Text.tomlQuote(copy.address) + "]\nhas_ipv6 = false\nusername = " + Text.tomlQuote(copy.username)
             + "\npassword = " + Text.tomlQuote(copy.password) + "\nskip_verification = false\nupstream_protocol = " + Text.tomlQuote(copy.transport) + "\nanti_dpi = " + (copy.antiDpi ? "true" : "false") + "\n"
         if !copy.dnsServers.isEmpty { endpoint += "dns_upstreams = [" + copy.dnsServers.map(Text.tomlQuote).joined(separator: ", ") + "]\n" }
         // IPv6 is routed into the tunnel too (the engine's own default): the endpoint has no IPv6, so the
         // engine refuses it there and programs fall back to IPv4 instead of leaving past the VPN.
         let listener = socksPort == 0
-            ? "[listener.tun]\nchange_system_dns = true\nincluded_routes = [\"0.0.0.0/0\", \"2000::/3\"]\nexcluded_routes = [" + excluded(foreignExcluded: foreignExcluded).map(Text.tomlQuote).joined(separator: ", ") + "]\nbypass_routing = \"system\"\n"
+            ? "[listener.tun]\nchange_system_dns = true\nincluded_routes = [\"0.0.0.0/0\", \"2000::/3\"]\nexcluded_routes = [" + excluded(foreignExcluded: foreignExcluded + viaEndpoints.map { $0 + "/32" }).map(Text.tomlQuote).joined(separator: ", ") + "]\nbypass_routing = \"system\"\n"
             : "[listener.socks]\naddress = \"127.0.0.1:\(socksPort)\"\n"
         // Application rules need the tunnel: through a SOCKS listener the engine cannot see the owner.
-        let routing = try copy.routing.engineConfig()
+        let routing = try copy.routing.engineConfig(own: routes)
         // With DNS servers set (by the user or the panel) every query goes to them through the VPN; otherwise the
         // engine sends names outside the rule set to the home resolver, apps included (engine/upstream/0003).
         let dnsEverywhere = copy.dnsServers.isEmpty ? "" : "dns_all_through_vpn = true\n"
+        let via = zip(routes.via, viaProxies).map { route, proxy in
+            // Through a SOCKS listener the engine cannot see the owner: programs need the tunnel.
+            var table = route
+            if socksPort != 0 { table.applications = [] }
+            return table.destinations.isEmpty && table.applications.isEmpty ? "" : table.viaTable(proxy)
+        }.joined()
         return "loglevel = \"info\"\nkillswitch_enabled = " + (socksPort == 0 && copy.killSwitch ? "true" : "false") + "\n" + dnsEverywhere + routing.keys
-            + (socksPort == 0 ? routing.applicationRules : "") + endpoint + listener
+            + (socksPort == 0 ? routing.applicationRules : "") + endpoint + listener + via
     }
 
     func excluded(foreignExcluded: [String]) -> [String] {

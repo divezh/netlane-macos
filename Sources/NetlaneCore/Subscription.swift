@@ -12,6 +12,8 @@ public struct Subscription: Codable, Equatable, Identifiable, Sendable {
     public var managedDns: [String]?
     /// Networks the panel keeps out of the tunnel (client_settings.bypass_networks).
     public var managedBypass: [String]?
+    /// Sites and programs the panel sends through a particular server (client_settings.server_routes).
+    public var managedRoutes: [ServerRoute]?
     public var settingsRevision: Int64 = 0
     /// What the panel says about the access itself: status, end date, monthly quota.
     public var accountStatus: String?
@@ -28,6 +30,11 @@ public struct Subscription: Codable, Equatable, Identifiable, Sendable {
         if !Subscription.looksLikeUrl(url) || url.count > 2048 { throw FormatError("Адрес подписки должен начинаться с https:// и вести на /sub/.") }
         if let dns = managedDns { managedDns = try DnsSettings.normalize(dns) }
         if let networks = managedBypass { managedBypass = try Coexistence.normalizeBypass(networks) }
+        if let routes = managedRoutes {
+            var checked: [ServerRoute] = []
+            for var route in routes { if (try? route.validate()) != nil { checked.append(route) } }
+            managedRoutes = checked
+        }
         if updateHours < 1 || updateHours > 24 { updateHours = Subscription.defaultHours }
         if let value = name, value.count > 64 || Text.hasControl(value) { name = nil }
         if !Account.knownStatus(accountStatus) { accountStatus = nil }
@@ -62,6 +69,7 @@ public struct SubscriptionFeed: Sendable {
     public var ruleSets: [RuleSet] = []
     public var dns: [String]?
     public var bypass: [String] = []
+    public var routes: [ServerRoute] = []
     public var settingsRevision: Int64 = 0
     public var accountStatus: String?, expiresAt: String?, quotaMonth: String?
     public var quotaBytes: Int64 = 0, quotaUsedBytes: Int64 = 0
@@ -114,6 +122,7 @@ public struct SubscriptionFeed: Sendable {
                 guard let entries = bypass as? [String] else { throw broken("неверные сети мимо Netlane") }
                 do { feed.bypass = try Coexistence.normalizeBypass(entries) } catch let error as FormatError { throw broken(error.message) }
             }
+            do { feed.routes = try ServerRoute.parse(config["server_routes"]) } catch let error as FormatError { throw broken(error.message) }
             var setIds = Set<String>(), names = Set<String>()
             for raw in sets {
                 guard let entry = raw as? [String: Any], let routing = entry["routing"] else { throw broken("нет правил набора") }
@@ -171,7 +180,7 @@ extension ClientState {
         func shape(_ sets: [RuleSet]) -> [[String]] {
             sets.sorted { ($0.remoteId ?? "") < ($1.remoteId ?? "") }.map { [$0.remoteId ?? "", $0.name, $0.routing.mode] + $0.routing.destinations }
         }
-        result.settingsChanged = subscriptions[s].settingsRevision != feed.settingsRevision || subscriptions[s].managedDns != feed.dns || (subscriptions[s].managedBypass ?? []) != feed.bypass || shape(oldSets) != shape(feed.ruleSets)
+        result.settingsChanged = subscriptions[s].settingsRevision != feed.settingsRevision || subscriptions[s].managedDns != feed.dns || (subscriptions[s].managedBypass ?? []) != feed.bypass || (subscriptions[s].managedRoutes ?? []) != feed.routes || shape(oldSets) != shape(feed.ruleSets)
         for incoming in feed.ruleSets {
             if let i = ruleSets.firstIndex(where: { $0.subscriptionId == subscriptionId && $0.remoteId == incoming.remoteId }) {
                 ruleSets[i].name = incoming.name; ruleSets[i].routing = incoming.routing
@@ -184,6 +193,7 @@ extension ClientState {
         ruleSets.removeAll { set in set.subscriptionId == subscriptionId && !feed.ruleSets.contains { $0.remoteId == set.remoteId } }
         subscriptions[s].managedDns = feed.dns
         subscriptions[s].managedBypass = feed.bypass
+        subscriptions[s].managedRoutes = feed.routes
         subscriptions[s].settingsRevision = feed.settingsRevision
         subscriptions[s].accountStatus = feed.accountStatus; subscriptions[s].expiresAt = feed.expiresAt; subscriptions[s].quotaMonth = feed.quotaMonth
         subscriptions[s].quotaBytes = feed.quotaBytes; subscriptions[s].quotaUsedBytes = feed.quotaUsedBytes
