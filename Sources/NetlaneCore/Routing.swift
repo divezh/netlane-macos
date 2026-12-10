@@ -93,11 +93,24 @@ public struct Routing: Codable, Equatable, Sendable {
     public var windowsOnlyApplications: Int { applications.filter { $0.executable != nil }.count }
 
     /// Top-level routing keys of the engine config, and the application rules after them.
-    public func engineConfig() throws -> (keys: String, applicationRules: String) {
+    /// `own`: the connected server's own panel route on top of the set: its sites go through the tunnel
+    /// in either mode and its programs get a VPN rule.
+    public func engineConfig(own: SessionRoutes? = nil) throws -> (keys: String, applicationRules: String) {
         var copy = self
         try copy.validate()
-        let keys = "vpn_mode = " + Text.tomlQuote(copy.mode) + "\nexclusions = [" + copy.destinations.map(Text.tomlQuote).joined(separator: ", ") + "]\n"
-        let rules = copy.macApplications.map { "[[application_rules]]\nprocess_name = " + Text.tomlQuote($0.name) + "\naction = " + Text.tomlQuote($0.action) + "\n" }.joined()
+        var destinations = copy.destinations
+        var applications = copy.macApplications
+        if let own = own {
+            let mine = Set(own.vpnDestinations)
+            if copy.mode == "general" { destinations.removeAll { mine.contains($0) } }
+            else { destinations += own.vpnDestinations.filter { !destinations.contains($0) } }
+            for name in own.vpnApplications {
+                if let i = applications.firstIndex(where: { $0.name.lowercased() == name.lowercased() }) { applications[i].action = "vpn" }
+                else { applications.append((name, "vpn")) }
+            }
+        }
+        let keys = "vpn_mode = " + Text.tomlQuote(copy.mode) + "\nexclusions = [" + destinations.map(Text.tomlQuote).joined(separator: ", ") + "]\n"
+        let rules = applications.map { "[[application_rules]]\nprocess_name = " + Text.tomlQuote($0.name) + "\naction = " + Text.tomlQuote($0.action) + "\n" }.joined()
         return (keys, rules)
     }
 
