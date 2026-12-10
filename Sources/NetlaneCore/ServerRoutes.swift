@@ -140,3 +140,42 @@ public struct SessionRoutes: Codable, Equatable, Sendable {
         }
     }
 }
+
+/// A route engine's health for the user: errors report at once; a server that dropped away (the engine
+/// waits for recovery without an error line, as on a reboot) reports when it is not back within the grace
+/// period, so that a short blip raises no notice.
+public final class RouteWatch: @unchecked Sendable {
+    public static let grace: TimeInterval = 10
+    private let index: Int
+    private let delay: TimeInterval
+    private let send: @Sendable (HelperProtocol.Event, String) -> Void
+    private let lock = NSLock()
+    private var waiting = 0      // generation of the pending recovery check, 0 if none
+    private var generation = 0
+    public init(index: Int, grace: TimeInterval = RouteWatch.grace, send: @escaping @Sendable (HelperProtocol.Event, String) -> Void) {
+        self.index = index; self.delay = grace; self.send = send
+    }
+
+    public func line(_ line: String) {
+        switch EngineEvent.classify(line) {
+        case .connected:
+            lock.lock(); waiting = 0; lock.unlock()
+            send(.routeConnected, String(index))
+        case .reconnecting:
+            lock.lock()
+            if waiting != 0 { lock.unlock(); return }
+            generation += 1; waiting = generation; let mine = generation
+            lock.unlock()
+            DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [self] in
+                lock.lock(); let still = waiting == mine; if still { waiting = 0 }; lock.unlock()
+                if still { send(.routeError, String(index)) }
+            }
+        case .failure:
+            send(.routeError, String(index))
+        default: break
+        }
+    }
+
+    /// The session ends: a pending check reports nothing.
+    public func stop() { lock.lock(); waiting = 0; lock.unlock() }
+}

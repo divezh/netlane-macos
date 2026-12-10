@@ -219,6 +219,7 @@ final class RouteEngine {
     let title: String
     let configPath: String
     let process = Process()
+    var health: RouteWatch?
     init(index: Int, title: String, configPath: String) { self.index = index; self.title = title; self.configPath = configPath }
 }
 
@@ -316,15 +317,14 @@ final class Session {
             let output = Pipe()
             engine.process.standardOutput = output; engine.process.standardError = output; engine.process.standardInput = FileHandle.nullDevice
             try engine.process.run()
-            Thread.detachNewThread { [self] in
+            // The main session keeps running: only this route's sites wait for their server.
+            let peer = self.peer
+            let health = RouteWatch(index: engine.index) { event, detail in peer.send(.event(event, detail: detail)) }
+            engine.health = health
+            Thread.detachNewThread {
                 Session.lines(output.fileHandleForReading) { line in
-                    self.peer.send(.log("маршрут \(engine.index): " + line))
-                    // The main session keeps running: only this route's sites wait for their server.
-                    switch EngineEvent.classify(line) {
-                    case .connected: self.peer.send(.event(.routeConnected, detail: String(engine.index)))
-                    case .failure: self.peer.send(.event(.routeError, detail: String(engine.index)))
-                    default: break
-                    }
+                    peer.send(.log("маршрут \(engine.index): " + line))
+                    health.line(line)
                 }
             }
         }
@@ -332,6 +332,7 @@ final class Session {
 
     /// SIGINT to every route engine, then harder signals for one that does not exit.
     private func stopRouteEngines() {
+        for engine in routeEngines { engine.health?.stop() }
         let running = routeEngines.filter { $0.process.isRunning }
         if running.isEmpty { return }
         for engine in running { engine.process.interrupt() }

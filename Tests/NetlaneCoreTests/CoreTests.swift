@@ -620,3 +620,26 @@ final class ServerRouteTests: XCTestCase {
         XCTAssertNotNil(HelperProtocol.decode(HelperProtocol.encode(.start(big))))
     }
 }
+
+final class RouteWatchTests: XCTestCase {
+    final class Events: @unchecked Sendable {
+        private let lock = NSLock(); private var list: [String] = []
+        func add(_ e: String) { lock.lock(); list.append(e); lock.unlock() }
+        var all: [String] { lock.lock(); defer { lock.unlock() }; return list }
+    }
+    let recovery = "10.12.2026 23:45:00.128462 INFO  [1] TRUSTTUNNEL_CLIENT_APP operator (): Waiting recovery: to next=1000ms error=1 Health check has timed out"
+    let connected = "10.12.2026 23:45:02.727863 INFO  [1] TRUSTTUNNEL_CLIENT_APP operator (): Successfully connected to endpoint"
+
+    func testBlipAndOutage() {
+        let events = Events()
+        let watch = RouteWatch(index: 2, grace: 0.3) { event, detail in events.add(event.rawValue + ":" + detail) }
+        watch.line(recovery); Thread.sleep(forTimeInterval: 0.1); watch.line(connected); Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertEqual(events.all, ["ROUTE_CONNECTED:2"], "a short blip raises no notice")
+        watch.line(recovery); watch.line(recovery); Thread.sleep(forTimeInterval: 0.7)
+        XCTAssertEqual(events.all, ["ROUTE_CONNECTED:2", "ROUTE_ERROR:2"], "a longer outage is reported once")
+        watch.line("10.12.2026 23:46:05.000000 ERROR [1] TRUSTTUNNEL_CLIENT_APP connect: Error: 5 Authorization Required")
+        XCTAssertEqual(events.all.last, "ROUTE_ERROR:2")
+        watch.line(recovery); watch.stop(); Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertEqual(events.all.count, 3, "a stopped session reports nothing")
+    }
+}
