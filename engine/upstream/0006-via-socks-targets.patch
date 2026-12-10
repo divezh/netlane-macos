@@ -587,10 +587,10 @@ index 164b96b..5c2f01d 100644
          return -1;
 diff --git a/core/src/via_routes.cpp b/core/src/via_routes.cpp
 new file mode 100644
-index 0000000..be2f132
+index 0000000..89f7fed
 --- /dev/null
 +++ b/core/src/via_routes.cpp
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,59 @@
 +#include "vpn/internal/via_routes.h"
 +
 +#include <iterator>
@@ -604,7 +604,9 @@ index 0000000..be2f132
 +        Uint8View bytes = address.addr();
 +        uint16_t port = address.port();
 +        result.push_back(char(bytes.size()));
-+        result.append(reinterpret_cast<const char *>(bytes.data()), bytes.size());
++        for (uint8_t byte : bytes) {
++            result.push_back(char(byte));
++        }
 +        result.push_back(char(port >> 8));
 +        result.push_back(char(port & 0xff));
 +    }
@@ -766,7 +768,7 @@ index 042e8c1..dcf010d 100644
 +}
 diff --git a/core/test/test_via_proxy.cpp b/core/test/test_via_proxy.cpp
 new file mode 100644
-index 0000000..267a2b0
+index 0000000..12c132f
 --- /dev/null
 +++ b/core/test/test_via_proxy.cpp
 @@ -0,0 +1,442 @@
@@ -999,10 +1001,12 @@ index 0000000..267a2b0
 +public:
 +    using Setup = std::function<void(VpnClient *)>;
 +
-+    Engine(VpnNetworkManager *network_manager, const char *username, const char *password, Setup setup) {
++    // Each engine owns its network manager: the socket manager is tied to one event loop, as each
++    // engine runs in its own process in production.
++    Engine(const char *username, const char *password, Setup setup) {
 +        m_parameters = {
 +                .ev_loop = m_ev_loop.get(),
-+                .network_manager = network_manager,
++                .network_manager = m_network_manager.get(),
 +                .handler = {client_handler, this},
 +                .cert_verify_handler = {.func =
 +                                                [](auto...) {
@@ -1057,6 +1061,7 @@ index 0000000..267a2b0
 +
 +private:
 +    DeclPtr<VpnEventLoop, &vpn_event_loop_destroy> m_ev_loop{vpn_event_loop_create()};
++    DeclPtr<VpnNetworkManager, &vpn_network_manager_destroy> m_network_manager{vpn_network_manager_get()};
 +    vpn_client::Parameters m_parameters{};
 +    std::unique_ptr<VpnClient> m_vpn;
 +    std::thread m_worker;
@@ -1086,8 +1091,6 @@ index 0000000..267a2b0
 +
 +class ViaProxyTest : public ::testing::Test {
 +public:
-+    DeclPtr<VpnNetworkManager, &vpn_network_manager_destroy> network_manager{vpn_network_manager_get()};
-+
 +    static void SetUpTestSuite() {
 +        signal(SIGPIPE, SIG_IGN);
 +        Logger::set_log_level(LOG_LEVEL_DEBUG);
@@ -1128,8 +1131,8 @@ index 0000000..267a2b0
 +    if (!destination.start()) {
 +        GTEST_SKIP() << "no non-loopback IPv4 address to listen on";
 +    }
-+    Engine b(network_manager.get(), nullptr, nullptr, nullptr);
-+    Engine a(network_manager.get(), nullptr, nullptr, via(b.port(), destination.text()));
++    Engine b(nullptr, nullptr, nullptr);
++    Engine a(nullptr, nullptr, via(b.port(), destination.text()));
 +
 +    EXPECT_EQ(exchange(a.port(), destination), "220 hello\npong:ping!");
 +    EXPECT_EQ(a.connect_requests.load(), 1);
@@ -1141,8 +1144,8 @@ index 0000000..267a2b0
 +    if (!destination.start()) {
 +        GTEST_SKIP() << "no non-loopback IPv4 address to listen on";
 +    }
-+    Engine b(network_manager.get(), nullptr, nullptr, nullptr);
-+    Engine a(network_manager.get(), nullptr, nullptr, via(b.port(), "203.0.113.0/24 example.org"));
++    Engine b(nullptr, nullptr, nullptr);
++    Engine a(nullptr, nullptr, via(b.port(), "203.0.113.0/24 example.org"));
 +
 +    EXPECT_EQ(exchange(a.port(), destination), "220 hello\npong:ping!");
 +    EXPECT_EQ(b.connect_requests.load(), 0);
@@ -1153,9 +1156,8 @@ index 0000000..267a2b0
 +    if (!destination.start()) {
 +        GTEST_SKIP() << "no non-loopback IPv4 address to listen on";
 +    }
-+    Engine b(network_manager.get(), "netlane", "per-session-secret", nullptr);
-+    Engine a(network_manager.get(), nullptr, nullptr,
-+            via(b.port(), destination.text(), "netlane", "per-session-secret"));
++    Engine b("netlane", "per-session-secret", nullptr);
++    Engine a(nullptr, nullptr, via(b.port(), destination.text(), "netlane", "per-session-secret"));
 +
 +    EXPECT_EQ(exchange(a.port(), destination), "220 hello\npong:ping!");
 +    EXPECT_EQ(b.connect_requests.load(), 1);
@@ -1166,8 +1168,8 @@ index 0000000..267a2b0
 +    if (!destination.start()) {
 +        GTEST_SKIP() << "no non-loopback IPv4 address to listen on";
 +    }
-+    Engine b(network_manager.get(), "netlane", "right", nullptr);
-+    Engine a(network_manager.get(), nullptr, nullptr, via(b.port(), destination.text(), "netlane", "wrong"));
++    Engine b("netlane", "right", nullptr);
++    Engine a(nullptr, nullptr, via(b.port(), destination.text(), "netlane", "wrong"));
 +
 +    int code = -1;
 +    EXPECT_EQ(exchange(a.port(), destination, &code), "");
@@ -1184,7 +1186,7 @@ index 0000000..267a2b0
 +    uint16_t dead_port = 0;
 +    int dead = tcp_listen(&dead_port);
 +    ::close(dead);
-+    Engine a(network_manager.get(), nullptr, nullptr, via(dead_port, destination.text()));
++    Engine a(nullptr, nullptr, via(dead_port, destination.text()));
 +
 +    int code = -1;
 +    EXPECT_EQ(exchange(a.port(), destination, &code), "");
@@ -1197,8 +1199,8 @@ index 0000000..267a2b0
 +    if (!destination.start()) {
 +        GTEST_SKIP() << "no non-loopback IPv4 address to listen on";
 +    }
-+    Engine b(network_manager.get(), nullptr, nullptr, nullptr);
-+    Engine a(network_manager.get(), nullptr, nullptr, [&](VpnClient *vpn) {
++    Engine b(nullptr, nullptr, nullptr);
++    Engine a(nullptr, nullptr, [&](VpnClient *vpn) {
 +        vpn->via_proxies.push_back({SocketAddress("127.0.0.1", b.port()), "", ""});
 +        vpn->domain_filter.set_via_targets({""});
 +    });
