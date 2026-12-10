@@ -2,7 +2,9 @@
 # Builds the Netlane engine for macOS: TrustTunnel Client at a pinned commit with our patches
 #   0001 — per-application routing and kill-switch retention (shared with the Windows client),
 #   0002 — the macOS part: finding the process that owns a connection (libproc),
-#   0003 — dns_all_through_vpn: every DNS query to the configured servers through the VPN.
+#   0003 — dns_all_through_vpn: every DNS query to the configured servers through the VPN,
+#   0004 — bypass_routing and dns_allowed options, route selection (shared with the Windows client),
+#   0005 — the macOS part: direct traffic by the unscoped system routes (NET_RT_DUMP).
 # Output: engine/dist/trusttunnel_client (universal: arm64 + x86_64) and engine/dist/LICENSE.
 #
 # Needs: Xcode Command Line Tools, cmake, ninja, python3, rustup, LLVM 21 linters and markdownlint-cli.

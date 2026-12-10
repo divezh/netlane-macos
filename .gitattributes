@@ -1,0 +1,6 @@
+# Shell scripts and sources must keep LF even in a Windows checkout: bash rejects CRLF.
+* text=auto eol=lf
+*.png binary
+*.icns binary
+*.pkg binary
+*.zip binary

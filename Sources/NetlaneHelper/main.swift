@@ -119,6 +119,33 @@ func listen(at path: String) -> Int32 {
     return fd
 }
 
+/// Every interface name that exists right now.
+func interfaceNames() -> Set<String> {
+    var names = Set<String>()
+    var list: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&list) == 0 else { return names }
+    defer { freeifaddrs(list) }
+    var item = list
+    while let current = item {
+        names.insert(String(cString: current.pointee.ifa_name))
+        item = current.pointee.ifa_next
+    }
+    return names
+}
+
+/// `netstat -rn -f inet`, or nothing when it does not answer within a few seconds.
+func routeTable() -> String? {
+    let netstat = Process()
+    netstat.executableURL = URL(fileURLWithPath: "/usr/sbin/netstat")
+    netstat.arguments = ["-rn", "-f", "inet"]
+    let output = Pipe()
+    netstat.standardOutput = output; netstat.standardError = FileHandle.nullDevice; netstat.standardInput = FileHandle.nullDevice
+    do { try netstat.run() } catch { return nil }
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    netstat.waitUntilExit()
+    return netstat.terminationStatus == 0 ? String(decoding: data, as: UTF8.self) : nil
+}
+
 /// Names of the tunnel interfaces that exist right now.
 func tunnelInterfaces() -> Set<String> {
     var names = Set<String>()
@@ -165,7 +192,12 @@ final class Session {
     func run(_ profile: Profile) {
         do {
             try checkEngine()
-            let config = try profile.engineConfig()
+            // Other VPNs up now keep their networks (Coexistence).
+            let others = Coexistence.detect(interfaceNames: interfaceNames(), netstat: routeTable)
+            if !others.names.isEmpty {
+                peer.send(.log("рядом другие VPN: " + others.names.joined(separator: ", ") + "; мимо Netlane: " + (others.excluded.isEmpty ? "ничего" : others.excluded.joined(separator: " "))))
+            }
+            let config = try profile.engineConfig(foreignExcluded: others.excluded)
             try FileManager.default.createDirectory(atPath: options.runDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             unlink(configPath)
             guard FileManager.default.createFile(atPath: configPath, contents: Data(config.utf8), attributes: [.posixPermissions: 0o600]) else { throw FormatError("Не удалось записать настройки сессии.") }
