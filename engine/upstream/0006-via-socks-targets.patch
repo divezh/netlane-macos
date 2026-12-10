@@ -1,0 +1,2140 @@
+diff --git a/core/CMakeLists.txt b/core/CMakeLists.txt
+index d50b0b6..75c4fd4 100644
+--- a/core/CMakeLists.txt
++++ b/core/CMakeLists.txt
+@@ -24,6 +24,7 @@ set(SOURCE_FILES
+         ${VPNCORE_SRC_DIR}/fake_upstream.cpp
+         ${VPNCORE_SRC_DIR}/utils.cpp
+         ${VPNCORE_SRC_DIR}/domain_filter.cpp
++        ${VPNCORE_SRC_DIR}/via_routes.cpp
+         ${VPNCORE_SRC_DIR}/domain_extractor.cpp
+         ${VPNCORE_SRC_DIR}/memory_buffer.cpp
+         ${VPNCORE_SRC_DIR}/memfile_buffer.cpp
+@@ -92,6 +93,8 @@ add_unit_test(test_dns_routing "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
+ target_link_libraries(test_dns_routing PRIVATE vpnlibs_core mock_dns_server)
+ add_unit_test(test_socks_idle_close "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
+ target_link_libraries(test_socks_idle_close PRIVATE vpnlibs_core)
++add_unit_test(test_via_proxy "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
++target_link_libraries(test_via_proxy PRIVATE vpnlibs_core)
+ add_unit_test(test_http2_upstream "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
+ target_link_libraries(test_http2_upstream PRIVATE vpnlibs_core)
+ 
+@@ -132,6 +135,7 @@ link_libraries(mock_dns_server_2)
+ target_include_directories(vpnlibs_core_mocked PUBLIC ${TEST_EXTRA_INCLUDES})
+ 
+ add_unit_test(test_domain_filter "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE FALSE)
++add_unit_test(test_via_routes "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE FALSE)
+ add_unit_test(test_utils "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE FALSE)
+ add_unit_test(test_domain_extractor "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE FALSE)
+ 
+diff --git a/core/include/vpn/internal/domain_filter.h b/core/include/vpn/internal/domain_filter.h
+index 6019512..1be689d 100644
+--- a/core/include/vpn/internal/domain_filter.h
++++ b/core/include/vpn/internal/domain_filter.h
+@@ -2,6 +2,8 @@
+ 
+ #include <bitset>
+ #include <chrono>
++#include <memory>
++#include <optional>
+ #include <set>
+ #include <string>
+ #include <string_view>
+@@ -102,6 +104,20 @@ public:
+      */
+     [[nodiscard]] VpnMode get_mode() const;
+ 
++    /**
++     * Netlane: destinations carried by other local proxies ("via" targets). Each entry holds
++     * exclusion-syntax entries separated by whitespace; the index of an entry identifies the target.
++     * A destination of a target counts as bypassed by the main tunnel in any mode, so that its
++     * connections reach the direct upstream which hands them over to the target.
++     */
++    void set_via_targets(const std::vector<std::string> &targets);
++
++    /** Netlane: index of the via target whose destinations include the domain. */
++    [[nodiscard]] std::optional<size_t> match_via_domain(std::string_view domain) const;
++
++    /** Netlane: index of the via target for the address or for the domain resolved for the tag. */
++    [[nodiscard]] std::optional<size_t> match_via_tag(const SockAddrTag &tag) const;
++
+ private:
+     enum MatchFlags : uint32_t;
+     using MatchFlagsSet = std::bitset<width_of<MatchFlags>()>;
+@@ -124,7 +140,13 @@ private:
+     ag::LruTimeoutCache<SocketAddress, uint8_t> m_exclusion_suspects{DEFAULT_CACHE_SIZE, DEFAULT_TAG_TTL};
+     ag::Logger m_log{"DOMAIN_FILTER"};
+ 
++    std::vector<std::unique_ptr<DomainFilter>> m_via;
++
+     static ParseResult parse_entry(std::string_view entry);
++    [[nodiscard]] bool match_domain_entries(std::string_view domain) const;
++    [[nodiscard]] bool match_address(const SocketAddress &addr) const;
++    [[nodiscard]] std::optional<size_t> match_via_address(const SocketAddress &addr) const;
++    [[nodiscard]] DomainFilterMatchStatus bypass_status() const;
+ };
+ 
+ } // namespace ag
+diff --git a/core/include/vpn/internal/via_routes.h b/core/include/vpn/internal/via_routes.h
+new file mode 100644
+index 0000000..49decc4
+--- /dev/null
++++ b/core/include/vpn/internal/via_routes.h
+@@ -0,0 +1,50 @@
++#pragma once
++
++#include <chrono>
++#include <cstddef>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <unordered_map>
++
++#include "common/socket_address.h"
++
++namespace ag {
++
++/** Netlane: a local SOCKS5 proxy (another engine) that carries connections of a via target. */
++struct ViaProxy {
++    SocketAddress address;
++    std::string username;
++    std::string password;
++};
++
++/**
++ * Netlane: connections assigned to a via target by their owning application. The connect-request
++ * handler records a flow on its own thread, the direct upstream looks it up on the event loop.
++ */
++class ViaFlows {
++public:
++    using Clock = std::chrono::steady_clock;
++    static constexpr std::chrono::seconds TTL{120};
++    static constexpr size_t MAX_FLOWS = 8192;
++
++    void add(const SocketAddress &src, const SocketAddress &dst, int protocol, size_t target,
++            Clock::time_point now = Clock::now());
++    [[nodiscard]] std::optional<size_t> find(const SocketAddress &src, const SocketAddress &dst, int protocol,
++            Clock::time_point now = Clock::now()) const;
++    void clear();
++    [[nodiscard]] size_t size() const;
++
++private:
++    struct Flow {
++        size_t target;
++        Clock::time_point expires;
++    };
++
++    mutable std::mutex m_mutex;
++    std::unordered_map<std::string, Flow> m_flows;
++
++    static std::string key(const SocketAddress &src, const SocketAddress &dst, int protocol);
++};
++
++} // namespace ag
+diff --git a/core/include/vpn/internal/vpn_client.h b/core/include/vpn/internal/vpn_client.h
+index 0913dbd..80cb27c 100644
+--- a/core/include/vpn/internal/vpn_client.h
++++ b/core/include/vpn/internal/vpn_client.h
+@@ -35,6 +35,7 @@
+ #include "vpn/internal/server_upstream.h"
+ #include "vpn/internal/tunnel.h"
+ #include "vpn/internal/utils.h"
++#include "vpn/internal/via_routes.h"
+ #include "vpn/internal/vpn_dns_resolver.h"
+ #include "vpn/vpn.h"
+ 
+@@ -182,6 +183,8 @@ public:
+     IdGenerator upstream_conn_id_generator{};           // connection id generator for server-side connections
+     std::optional<VpnDnsResolveId> dns_health_check_id; // ID of the resolve for a DNS upstream health check
+     DomainFilter domain_filter;                         // decides if connection should be bypassed over VPN
++    std::vector<ViaProxy> via_proxies;                  // Netlane: local proxies of the via targets
++    ViaFlows via_flows;                                 // Netlane: connections assigned to via targets by application
+     std::set<event_loop::AutoTaskId> deferred_tasks;
+     std::unique_ptr<EndpointConnector> endpoint_connector; // connects to endpoint using given upstream(s)
+     std::optional<std::string> tmp_files_base_path;        // directory where some temporary files will be stored
+diff --git a/core/include/vpn/via.h b/core/include/vpn/via.h
+new file mode 100644
+index 0000000..b3297de
+--- /dev/null
++++ b/core/include/vpn/via.h
+@@ -0,0 +1,33 @@
++#pragma once
++
++#include <cstddef>
++#include <string>
++#include <vector>
++
++#include "common/socket_address.h"
++#include "vpn/vpn.h"
++
++namespace ag {
++
++/**
++ * Netlane: a "via" target. Connections to its destinations, or of applications assigned to it,
++ * leave the tunnel through the direct upstream to the local SOCKS5 proxy `proxy` (typically another
++ * engine in SOCKS mode connected to a different server) instead of the main endpoint.
++ */
++struct VpnViaTarget {
++    SocketAddress proxy;
++    std::string username;
++    std::string password;
++    std::string destinations; ///< exclusion-syntax entries separated by whitespace
++};
++
++/**
++ * Set the via targets. Call after `vpn_open()` and before `vpn_connect()`.
++ * @return false if a target is invalid, nothing is changed then
++ */
++bool vpn_set_via_targets(Vpn *vpn, const std::vector<VpnViaTarget> &targets);
++
++/** Assign a connection to a via target (thread-safe, the connect-request handler calls it). */
++void vpn_via_add_flow(Vpn *vpn, const SocketAddress &src, const SocketAddress &dst, int protocol, size_t target);
++
++} // namespace ag
+diff --git a/core/src/direct_upstream.cpp b/core/src/direct_upstream.cpp
+index 8cc95e9..060aec2 100644
+--- a/core/src/direct_upstream.cpp
++++ b/core/src/direct_upstream.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ #include <utility>
+ 
+ #include <event2/util.h>
+@@ -9,6 +10,7 @@
+ #include "direct_upstream.h"
+ #include "net/network_manager.h"
+ #include "net/utils.h"
++#include "vpn/internal/via_routes.h"
+ #include "vpn/internal/vpn_client.h"
+ #include "vpn/utils.h"
+ 
+@@ -92,6 +94,14 @@ void DirectUpstream::tcp_socket_handler(void *arg, TcpSocketEvent what, void *da
+ 
+     switch (what) {
+     case TCP_SOCKET_EVENT_CONNECTED: {
++        if (auto it = upstream->m_tcp_connections.find(ctx->conn_id);
++                it != upstream->m_tcp_connections.end() && it->second.socks != nullptr) {
++            log_conn(upstream, ctx->conn_id, dbg, "Connected to via proxy, starting SOCKS5 handshake");
++            // The tunnel enables reads only once the connection is open, the handshake needs them before.
++            tcp_socket_set_read_enabled(it->second.socket.get(), true);
++            upstream->socks_write(ctx->conn_id, &it->second, it->second.socks->start());
++            break;
++        }
+         log_conn(upstream, ctx->conn_id, dbg, "Connected to remote host successfully");
+         upstream->handler.func(upstream->handler.arg, SERVER_EVENT_CONNECTION_OPENED, &ctx->conn_id);
+         break;
+@@ -104,6 +114,16 @@ void DirectUpstream::tcp_socket_handler(void *arg, TcpSocketEvent what, void *da
+             break;
+         }
+ 
++        if (conn_iter->second.socks != nullptr) {
++            if (!upstream->socks_read(conn_id, &conn_iter->second)) {
++                break;
++            }
++            conn_iter = upstream->m_tcp_connections.find(conn_id);
++            if (conn_iter == upstream->m_tcp_connections.end() || conn_iter->second.socks != nullptr) {
++                break;
++            }
++        }
++
+         TcpSocket *socket = conn_iter->second.socket.get();
+ 
+         constexpr size_t READ_BUDGET = 64;
+@@ -151,8 +171,19 @@ void DirectUpstream::tcp_socket_handler(void *arg, TcpSocketEvent what, void *da
+     }
+     case TCP_SOCKET_EVENT_SENT: {
+         const TcpSocketSentEvent *sock_event = (TcpSocketSentEvent *) data;
++        size_t bytes = sock_event->bytes;
++        if (auto it = upstream->m_tcp_connections.find(ctx->conn_id);
++                it != upstream->m_tcp_connections.end() && it->second.socks_unsent > 0) {
++            // The tunnel never wrote the SOCKS5 handshake, so it must not hear about it.
++            size_t handshake = std::min(bytes, it->second.socks_unsent);
++            it->second.socks_unsent -= handshake;
++            bytes -= handshake;
++            if (bytes == 0) {
++                break;
++            }
++        }
+ 
+-        ServerDataSentEvent serv_event = {ctx->conn_id, sock_event->bytes};
++        ServerDataSentEvent serv_event = {ctx->conn_id, bytes};
+         upstream->handler.func(upstream->handler.arg, SERVER_EVENT_DATA_SENT, &serv_event);
+ 
+         break;
+@@ -298,7 +329,94 @@ uint64_t DirectUpstream::open_udp_connection(const SocketAddress &peer) {
+     return id;
+ }
+ 
+-uint64_t DirectUpstream::open_connection(const TunnelAddressPair *addr, int proto, std::string_view) {
++std::optional<size_t> DirectUpstream::via_target(
++        const TunnelAddressPair *addr, const SocketAddress &peer, int proto, std::string_view app_name) const {
++    if (this->vpn->via_proxies.empty()) {
++        return std::nullopt;
++    }
++    std::optional<size_t> target = this->vpn->via_flows.find(addr->src, peer, proto);
++    if (!target.has_value()) {
++        target = this->vpn->domain_filter.match_via_tag(SockAddrTag{peer, std::string(app_name)});
++    }
++    if (target.has_value() && *target >= this->vpn->via_proxies.size()) {
++        return std::nullopt;
++    }
++    return target;
++}
++
++uint64_t DirectUpstream::open_via_connection(size_t target, const SocketAddress &peer) {
++    const ViaProxy &proxy = this->vpn->via_proxies[target];
++    if (!Socks5ClientHandshake::valid_parameters(peer, proxy.username, proxy.password)) {
++        log_upstream(this, dbg, "Can't route {} via target {}", peer, target);
++        return NON_ID;
++    }
++    uint64_t id = open_tcp_connection(proxy.address);
++    if (id == NON_ID) {
++        return NON_ID;
++    }
++    log_conn(this, id, dbg, "{} via target {} (proxy {})", peer, target, proxy.address);
++    m_tcp_connections[id].socks = std::make_unique<Socks5ClientHandshake>(peer, proxy.username, proxy.password);
++    return id;
++}
++
++bool DirectUpstream::socks_write(uint64_t id, TcpConnection *conn, const std::vector<uint8_t> &data) {
++    conn->socks_unsent += data.size();
++    VpnError error = tcp_socket_write(conn->socket.get(), data.data(), data.size());
++    if (error.code != 0) {
++        socks_fail(id, safe_to_string_view(error.text));
++        return false;
++    }
++    return true;
++}
++
++void DirectUpstream::socks_fail(uint64_t id, std::string_view error) {
++    log_conn(this, id, dbg, "Via proxy handshake failed: {}", error);
++    ServerError serv_event = {id, {ag::utils::AG_ECONNREFUSED, "SOCKS5 handshake with the via proxy failed"}};
++    this->handler.func(this->handler.arg, SERVER_EVENT_ERROR, &serv_event);
++    m_tcp_connections.erase(id);
++}
++
++bool DirectUpstream::socks_read(uint64_t id, TcpConnection *conn) {
++    TcpSocket *socket = conn->socket.get();
++    constexpr size_t READ_BUDGET = 16;
++    for (size_t i = 0; i < READ_BUDGET; ++i) {
++        tcp_socket::PeekResult result = tcp_socket_peek(socket);
++        if (std::holds_alternative<tcp_socket::NoData>(result)) {
++            return true;
++        }
++        if (std::holds_alternative<tcp_socket::Eof>(result)) {
++            socks_fail(id, "the proxy closed the connection");
++            return false;
++        }
++
++        U8View chunk = std::get<tcp_socket::Chunk>(result);
++        Socks5ClientHandshake::Step step = conn->socks->feed({chunk.data(), chunk.size()});
++        if (step.status == Socks5ClientHandshake::FAILED) {
++            socks_fail(id, step.error);
++            return false;
++        }
++        if (step.consumed > 0 && !tcp_socket_drain(socket, step.consumed)) {
++            socks_fail(id, "couldn't drain the socket buffer");
++            return false;
++        }
++        if (step.status == Socks5ClientHandshake::SEND) {
++            if (!socks_write(id, conn, step.out)) {
++                return false;
++            }
++        } else if (step.status == Socks5ClientHandshake::DONE) {
++            log_conn(this, id, dbg, "Via proxy connected to the target");
++            conn->socks.reset();
++            // Back to the state of a fresh connection: the tunnel enables reads by flow control, and
++            // any target data already buffered is delivered then.
++            tcp_socket_set_read_enabled(socket, false);
++            this->handler.func(this->handler.arg, SERVER_EVENT_CONNECTION_OPENED, &id);
++            return m_tcp_connections.contains(id);
++        }
++    }
++    return true;
++}
++
++uint64_t DirectUpstream::open_connection(const TunnelAddressPair *addr, int proto, std::string_view app_name) {
+     uint64_t id = NON_ID;
+ 
+     const auto *peer = std::get_if<SocketAddress>(&addr->dst);
+@@ -307,6 +425,16 @@ uint64_t DirectUpstream::open_connection(const TunnelAddressPair *addr, int prot
+         return NON_ID;
+     }
+ 
++    if (std::optional<size_t> via = via_target(addr, *peer, proto, app_name); via.has_value()) {
++        // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
++        if (ipproto_to_transport_protocol(proto).value() != utils::TP_TCP) {
++            // SOCKS5 UDP ASSOCIATE is not supported: refusing makes QUIC fall back to TCP.
++            log_upstream(this, dbg, "UDP to {} via target {} is not supported", *peer, *via);
++            return NON_ID;
++        }
++        return open_via_connection(*via, *peer);
++    }
++
+     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+     switch (ipproto_to_transport_protocol(proto).value()) {
+     case utils::TP_TCP:
+diff --git a/core/src/direct_upstream.h b/core/src/direct_upstream.h
+index 9d99a83..a625c40 100644
+--- a/core/src/direct_upstream.h
++++ b/core/src/direct_upstream.h
+@@ -9,6 +9,7 @@
+ #include <vector>
+ 
+ #include "common/logger.h"
++#include "net/socks5_client.h"
+ #include "net/tcp_socket.h"
+ #include "net/udp_socket.h"
+ #include "vpn/internal/server_upstream.h"
+@@ -36,6 +37,9 @@ private:
+ 
+     struct TcpConnection : public Connection {
+         TcpSocketPtr socket;
++        // Netlane: set while the connection is being set up through a via target's SOCKS5 proxy
++        std::unique_ptr<Socks5ClientHandshake> socks;
++        size_t socks_unsent = 0; // handshake bytes written but not yet reported as sent
+     };
+ 
+     struct UdpConnection : public Connection {
+@@ -76,6 +80,13 @@ private:
+     static void on_async_task(void *arg, TaskId);
+ 
+     uint64_t open_tcp_connection(const SocketAddress &peer);
++    uint64_t open_via_connection(size_t target, const SocketAddress &peer);
++    std::optional<size_t> via_target(
++            const TunnelAddressPair *addr, const SocketAddress &peer, int proto, std::string_view app_name) const;
++    bool socks_write(uint64_t id, TcpConnection *conn, const std::vector<uint8_t> &data);
++    void socks_fail(uint64_t id, std::string_view error);
++    /** @return false if the connection is gone or failed, true if the caller may keep handling it */
++    bool socks_read(uint64_t id, TcpConnection *conn);
+     uint64_t open_udp_connection(const SocketAddress &peer);
+     void cancel_icmp_request(const IcmpRequestKey &key, uint16_t seqno);
+     void update_system_dns_redirect_peers(std::span<std::string> servers);
+diff --git a/core/src/dns_handler.cpp b/core/src/dns_handler.cpp
+index bc11359..2463a18 100644
+--- a/core/src/dns_handler.cpp
++++ b/core/src/dns_handler.cpp
+@@ -963,7 +963,10 @@ void ag::DnsHandler::on_dns_response(uint64_t upstream_conn_id, U8View message)
+     auto decode_result = dns_utils::decode_packet(message);
+     if (auto *response = std::get_if<dns_utils::DecodedReply>(&decode_result)) {
+         if (std::ranges::any_of(response->names, [&](const std::string &name) {
+-                return DFMS_EXCLUSION == ServerUpstream::vpn->domain_filter.match_domain(name);
++                const DomainFilter &filter = ServerUpstream::vpn->domain_filter;
++                // Netlane: in selective mode a via target's domain is not an exclusion, yet its
++                // connections must be scanned for the domain too.
++                return DFMS_EXCLUSION == filter.match_domain(name) || filter.match_via_domain(name).has_value();
+             })) {
+             // Add exclusion suspects.
+             for (const auto &addr : response->addresses) {
+diff --git a/core/src/domain_filter.cpp b/core/src/domain_filter.cpp
+index c1753a5..0b851e5 100644
+--- a/core/src/domain_filter.cpp
++++ b/core/src/domain_filter.cpp
+@@ -136,6 +136,14 @@ bool DomainFilter::update_exclusions(VpnMode mode_, std::string_view exclusions)
+ }
+ 
+ DomainFilterMatchStatus DomainFilter::match_domain(std::string_view domain) const {
++    if (auto via = match_via_domain(domain); via.has_value()) {
++        log_filter(this, dbg, "Domain {} goes via target {}", domain, *via);
++        return bypass_status();
++    }
++    return match_domain_entries(domain) ? DFMS_EXCLUSION : DFMS_DEFAULT;
++}
++
++bool DomainFilter::match_domain_entries(std::string_view domain) const {
+     bool www_prefixed = starts_with(domain, WWW_PREFIX);
+     std::string seek = !www_prefixed ? std::string(domain) : std::string(domain.substr(WWW_PREFIX.length()));
+ 
+@@ -150,7 +158,7 @@ DomainFilterMatchStatus DomainFilter::match_domain(std::string_view domain) cons
+                     || (flags.test(DFMM_SUBDOMAINS) && (seek.length() < domain.length()));
+             if (found) {
+                 log_filter(this, dbg, "Matched domain: {}", seek);
+-                return DFMS_EXCLUSION;
++                return true;
+             }
+         }
+ 
+@@ -162,31 +170,41 @@ DomainFilterMatchStatus DomainFilter::match_domain(std::string_view domain) cons
+         seek.erase(0, next_dot + 1);
+     }
+ 
+-    return DFMS_DEFAULT;
++    return false;
+ }
+ 
+-DomainFilterMatchResult DomainFilter::match_tag(const SockAddrTag &tag) const {
+-    DomainFilterMatchResult result{.status = DFMS_DEFAULT};
+-
+-    SocketAddress addr_no_port = tag.addr;
++bool DomainFilter::match_address(const SocketAddress &address) const {
++    SocketAddress addr_no_port = address;
+     addr_no_port.set_port(0);
+ 
+-    bool found = m_addresses.contains(tag.addr);
++    bool found = m_addresses.contains(address);
+     if (!found) {
+         found = m_addresses.contains(addr_no_port);
+     }
+ 
+     if (!found) {
+-        const Uint8View addr = tag.addr.addr();
++        const Uint8View addr = address.addr();
+         ag::CidrRange addr_cidr(addr, addr.size() * 8);
+         found = m_cidr_ranges.includes(addr_cidr);
+     }
+ 
+     if (!found) {
+-        found = m_ports_only.contains(tag.addr.port());
++        found = m_ports_only.contains(address.port());
+     }
+ 
+-    if (found) {
++    return found;
++}
++
++DomainFilterMatchResult DomainFilter::match_tag(const SockAddrTag &tag) const {
++    DomainFilterMatchResult result{.status = DFMS_DEFAULT};
++
++    SocketAddress addr_no_port = tag.addr;
++    addr_no_port.set_port(0);
++
++    if (auto via = match_via_address(tag.addr); via.has_value()) {
++        log_filter(this, trace, "Address goes via target {}: {}", *via, tag.addr);
++        result.status = bypass_status();
++    } else if (match_address(tag.addr)) {
+         log_filter(this, trace, "Address matched against exclusion list: {}", tag.addr);
+         result.status = DFMS_EXCLUSION;
+     } else if (auto domain = m_resolved_tags.get(tag)) {
+@@ -200,6 +218,51 @@ DomainFilterMatchResult DomainFilter::match_tag(const SockAddrTag &tag) const {
+     return result;
+ }
+ 
++void DomainFilter::set_via_targets(const std::vector<std::string> &targets) {
++    m_via.clear();
++    for (const std::string &destinations : targets) {
++        auto filter = std::make_unique<DomainFilter>();
++        filter->update_exclusions(VPN_MODE_GENERAL, destinations);
++        m_via.emplace_back(std::move(filter));
++    }
++    log_filter(this, info, "Via targets: {}", m_via.size());
++}
++
++std::optional<size_t> DomainFilter::match_via_domain(std::string_view domain) const {
++    for (size_t i = 0; i < m_via.size(); ++i) {
++        if (m_via[i]->match_domain_entries(domain)) {
++            return i;
++        }
++    }
++    return std::nullopt;
++}
++
++std::optional<size_t> DomainFilter::match_via_address(const SocketAddress &addr) const {
++    for (size_t i = 0; i < m_via.size(); ++i) {
++        if (m_via[i]->match_address(addr)) {
++            return i;
++        }
++    }
++    return std::nullopt;
++}
++
++std::optional<size_t> DomainFilter::match_via_tag(const SockAddrTag &tag) const {
++    if (m_via.empty()) {
++        return std::nullopt;
++    }
++    if (auto via = match_via_address(tag.addr); via.has_value()) {
++        return via;
++    }
++    if (auto domain = m_resolved_tags.get(tag)) {
++        return match_via_domain(*domain);
++    }
++    return std::nullopt;
++}
++
++DomainFilterMatchStatus DomainFilter::bypass_status() const {
++    return m_mode == VPN_MODE_GENERAL ? DFMS_EXCLUSION : DFMS_DEFAULT;
++}
++
+ void DomainFilter::add_resolved_tag(SockAddrTag tag, std::string domain) {
+     log_filter(this, dbg, "{}#{} -> {}", tag.addr, tag.appname, domain);
+ 
+@@ -221,6 +284,11 @@ std::vector<std::string_view> DomainFilter::get_resolvable_exclusions() const {
+             names.emplace_back(name);
+         }
+     }
++    for (const auto &via : m_via) {
++        for (std::string_view name : via->get_resolvable_exclusions()) {
++            names.emplace_back(name);
++        }
++    }
+ 
+     return names;
+ }
+diff --git a/core/src/tunnel.cpp b/core/src/tunnel.cpp
+index 164b96b..5c2f01d 100644
+--- a/core/src/tunnel.cpp
++++ b/core/src/tunnel.cpp
+@@ -987,7 +987,10 @@ static std::shared_ptr<ServerUpstream> select_upstream(
+                     : (upstream.get() == self->fake_upstream.get())        ? "fake"
+                                                                            : "unknown");
+ 
+-    uint64_t server_id = upstream->open_connection(&conn->addr, conn->proto, {});
++    // Netlane: the application name keys the resolved-domain cache, which via targets match against.
++    uint64_t server_id = upstream->open_connection(&conn->addr, conn->proto,
++            (upstream.get() == self->vpn->bypass_upstream.get()) ? std::string_view(conn->app_name)
++                                                                 : std::string_view{});
+     if (server_id == NON_ID) {
+         log_conn(self, conn, dbg, "Couldn't open connection on new upstream");
+         return -1;
+diff --git a/core/src/via_routes.cpp b/core/src/via_routes.cpp
+new file mode 100644
+index 0000000..89f7fed
+--- /dev/null
++++ b/core/src/via_routes.cpp
+@@ -0,0 +1,59 @@
++#include "vpn/internal/via_routes.h"
++
++#include <iterator>
++
++namespace ag {
++
++// Raw address bytes and ports: no text formatting, which on Windows needs Winsock initialised.
++std::string ViaFlows::key(const SocketAddress &src, const SocketAddress &dst, int protocol) {
++    std::string result;
++    for (const SocketAddress &address : {src, dst}) {
++        Uint8View bytes = address.addr();
++        uint16_t port = address.port();
++        result.push_back(char(bytes.size()));
++        for (uint8_t byte : bytes) {
++            result.push_back(char(byte));
++        }
++        result.push_back(char(port >> 8));
++        result.push_back(char(port & 0xff));
++    }
++    result.push_back(char(protocol));
++    return result;
++}
++
++void ViaFlows::add(
++        const SocketAddress &src, const SocketAddress &dst, int protocol, size_t target, Clock::time_point now) {
++    std::scoped_lock l(m_mutex);
++    if (m_flows.size() >= MAX_FLOWS) {
++        std::erase_if(m_flows, [now](const auto &entry) {
++            return entry.second.expires <= now;
++        });
++    }
++    if (m_flows.size() >= MAX_FLOWS) {
++        // Still full of live flows: drop an arbitrary one rather than grow without a bound.
++        m_flows.erase(m_flows.begin());
++    }
++    m_flows.insert_or_assign(key(src, dst, protocol), Flow{target, now + TTL});
++}
++
++std::optional<size_t> ViaFlows::find(
++        const SocketAddress &src, const SocketAddress &dst, int protocol, Clock::time_point now) const {
++    std::scoped_lock l(m_mutex);
++    auto it = m_flows.find(key(src, dst, protocol));
++    if (it == m_flows.end() || it->second.expires <= now) {
++        return std::nullopt;
++    }
++    return it->second.target;
++}
++
++void ViaFlows::clear() {
++    std::scoped_lock l(m_mutex);
++    m_flows.clear();
++}
++
++size_t ViaFlows::size() const {
++    std::scoped_lock l(m_mutex);
++    return m_flows.size();
++}
++
++} // namespace ag
+diff --git a/core/src/vpn_manager.cpp b/core/src/vpn_manager.cpp
+index cdb354c..e09bbc1 100644
+--- a/core/src/vpn_manager.cpp
++++ b/core/src/vpn_manager.cpp
+@@ -17,6 +17,7 @@
+ #include "vpn/internal/domain_filter.h"
+ #include "vpn/internal/utils.h"
+ #include "vpn/utils.h"
++#include "vpn/via.h"
+ #include "vpn/vpn.h"
+ #include "vpn_fsm.h"
+ #include "vpn_manager.h"
+@@ -523,6 +524,40 @@ void vpn_complete_connect_request(Vpn *vpn, const VpnConnectionInfo *info) {
+     });
+ }
+ 
++bool vpn_set_via_targets(Vpn *vpn, const std::vector<VpnViaTarget> &targets) {
++    static constexpr size_t MAX_VIA_TARGETS = 16;
++    if (targets.size() > MAX_VIA_TARGETS) {
++        log_vpn(vpn, err, "Too many via targets: {}", targets.size());
++        return false;
++    }
++    for (const VpnViaTarget &target : targets) {
++        bool credentials_ok = target.username.empty()
++                ? target.password.empty()
++                : target.username.size() <= 255 && !target.password.empty() && target.password.size() <= 255;
++        if (!target.proxy.valid() || target.proxy.port() == 0 || !credentials_ok) {
++            log_vpn(vpn, err, "Invalid via target proxy: {}", target.proxy);
++            return false;
++        }
++    }
++
++    // Before `vpn_connect()` no connection exists yet, so nothing on the event loop reads these.
++    std::unique_lock l(vpn->stop_guard);
++    std::vector<std::string> destinations;
++    vpn->client.via_proxies.clear();
++    for (const VpnViaTarget &target : targets) {
++        vpn->client.via_proxies.push_back({target.proxy, target.username, target.password});
++        destinations.push_back(target.destinations);
++        log_vpn(vpn, info, "Via target {}: proxy {}", vpn->client.via_proxies.size() - 1, target.proxy);
++    }
++    vpn->client.via_flows.clear();
++    vpn->client.domain_filter.set_via_targets(destinations);
++    return true;
++}
++
++void vpn_via_add_flow(Vpn *vpn, const SocketAddress &src, const SocketAddress &dst, int protocol, size_t target) {
++    vpn->client.via_flows.add(src, dst, protocol, target);
++}
++
+ void vpn_update_exclusions(Vpn *vpn, VpnMode mode, VpnStr exclusions) {
+     log_vpn(vpn, info, "...");
+ 
+diff --git a/core/test/test_domain_filter.cpp b/core/test/test_domain_filter.cpp
+index 042e8c1..dcf010d 100644
+--- a/core/test/test_domain_filter.cpp
++++ b/core/test/test_domain_filter.cpp
+@@ -221,3 +221,58 @@ TEST(DomainFilterTest, ValidateEntry) {
+     ASSERT_EQ(DFVS_OK_PORT, DomainFilter::validate_entry("*:443"));
+     ASSERT_EQ(DFVS_OK_PORT, DomainFilter::validate_entry("*:65535"));
+ }
++
++// Netlane: via targets
++TEST(ViaTargets, DomainsGoToTheBypassSideInBothModes) {
++    DomainFilter filter;
++    filter.set_via_targets({"*.serverb.example 203.0.113.0/24", "chat.example"});
++
++    ASSERT_TRUE(filter.update_exclusions(VPN_MODE_GENERAL, "local.example"));
++    EXPECT_EQ(filter.match_domain("api.serverb.example"), DFMS_EXCLUSION);
++    EXPECT_EQ(filter.match_domain("chat.example"), DFMS_EXCLUSION);
++    EXPECT_EQ(filter.match_domain("local.example"), DFMS_EXCLUSION);
++    EXPECT_EQ(filter.match_domain("other.example"), DFMS_DEFAULT);
++    EXPECT_EQ(filter.match_via_domain("api.serverb.example"), std::optional<size_t>(0));
++    EXPECT_EQ(filter.match_via_domain("www.chat.example"), std::optional<size_t>(1));
++    EXPECT_EQ(filter.match_via_domain("local.example"), std::nullopt);
++
++    // Selective: listed destinations go through the VPN, a via destination must not.
++    ASSERT_TRUE(filter.update_exclusions(VPN_MODE_SELECTIVE, "chat.example local.example"));
++    EXPECT_EQ(filter.match_domain("chat.example"), DFMS_DEFAULT);
++    EXPECT_EQ(filter.match_domain("api.serverb.example"), DFMS_DEFAULT);
++    EXPECT_EQ(filter.match_domain("local.example"), DFMS_EXCLUSION);
++    // Updating exclusions keeps the via targets.
++    EXPECT_EQ(filter.match_via_domain("chat.example"), std::optional<size_t>(1));
++}
++
++TEST(ViaTargets, TagsByAddressAndResolvedDomain) {
++    DomainFilter filter;
++    filter.set_via_targets({"203.0.113.0/24", "*.serverb.example"});
++    ASSERT_TRUE(filter.update_exclusions(VPN_MODE_SELECTIVE, "203.0.113.10"));
++
++    SocketAddress in_range("203.0.113.10:443");
++    EXPECT_EQ(filter.match_tag({in_range}).status, DFMS_DEFAULT);
++    EXPECT_EQ(filter.match_via_tag({in_range}), std::optional<size_t>(0));
++
++    SocketAddress other("198.51.100.5:443");
++    EXPECT_EQ(filter.match_via_tag({other, "app"}), std::nullopt);
++    filter.add_resolved_tag({other, "app"}, "cdn.serverb.example");
++    EXPECT_EQ(filter.match_via_tag({other, "app"}), std::optional<size_t>(1));
++    EXPECT_EQ(filter.match_tag({other, "app"}).status, DFMS_DEFAULT);
++    // The cache is per application.
++    EXPECT_EQ(filter.match_via_tag({other, "other"}), std::nullopt);
++
++    ASSERT_TRUE(filter.update_exclusions(VPN_MODE_GENERAL, ""));
++    EXPECT_EQ(filter.match_tag({in_range}).status, DFMS_EXCLUSION);
++
++    auto names = filter.get_resolvable_exclusions();
++    EXPECT_TRUE(names.empty()); // wildcards are not resolvable
++    filter.set_via_targets({"chat.example"});
++    names = filter.get_resolvable_exclusions();
++    ASSERT_EQ(names.size(), 1u);
++    EXPECT_EQ(names[0], "chat.example");
++
++    filter.set_via_targets({});
++    EXPECT_EQ(filter.match_via_tag({in_range}), std::nullopt);
++    EXPECT_EQ(filter.match_tag({in_range}).status, DFMS_DEFAULT);
++}
+diff --git a/core/test/test_via_proxy.cpp b/core/test/test_via_proxy.cpp
+new file mode 100644
+index 0000000..12c132f
+--- /dev/null
++++ b/core/test/test_via_proxy.cpp
+@@ -0,0 +1,442 @@
++// Netlane: connections of a via target leave the direct upstream through the target's local
++// SOCKS5 proxy. Two in-process engines play the parts: "B" is the via proxy (a SOCKS listener
++// connecting directly, as a secondary engine would connect through its server), "A" is the main
++// engine whose direct upstream hands via connections to B.
++
++#ifdef _WIN32
++
++#include <gtest/gtest.h>
++
++TEST(ViaProxyTest, SkippedOnWindows) {
++    GTEST_SKIP() << "the test drives POSIX sockets directly";
++}
++
++#else
++
++#include <arpa/inet.h>
++#include <ifaddrs.h>
++#include <net/if.h>
++#include <netinet/in.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <chrono>
++#include <csignal>
++#include <cstring>
++#include <functional>
++#include <memory>
++#include <optional>
++#include <string>
++#include <thread>
++
++#include <gtest/gtest.h>
++
++#include "common/logger.h"
++#include "net/network_manager.h"
++#include "socks_listener.h"
++#include "vpn/event_loop.h"
++#include "vpn/internal/vpn_client.h"
++#include "vpn/utils.h"
++
++using namespace ag;
++using namespace std::chrono_literals;
++
++static bool wait_readable(int fd, std::chrono::milliseconds timeout) {
++    pollfd p = {fd, POLLIN, 0};
++    return poll(&p, 1, (int) timeout.count()) > 0;
++}
++
++static bool read_exact(int fd, void *buf, size_t size, std::chrono::milliseconds timeout = 5s) {
++    auto *p = (uint8_t *) buf;
++    size_t got = 0;
++    auto deadline = std::chrono::steady_clock::now() + timeout;
++    while (got < size) {
++        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
++        if (left.count() <= 0 || !wait_readable(fd, left)) {
++            return false;
++        }
++        ssize_t r = ::read(fd, p + got, size - got);
++        if (r <= 0) {
++            return false;
++        }
++        got += (size_t) r;
++    }
++    return true;
++}
++
++static bool write_all(int fd, const void *buf, size_t size) {
++    auto *p = (const uint8_t *) buf;
++    size_t sent = 0;
++    while (sent < size) {
++        ssize_t r = ::write(fd, p + sent, size - sent);
++        if (r <= 0) {
++            return false;
++        }
++        sent += (size_t) r;
++    }
++    return true;
++}
++
++// Loopback destinations always bypass routing decisions, so the destination listens on another
++// local address.
++static std::optional<in_addr> local_address() {
++    ifaddrs *list = nullptr;
++    if (0 != getifaddrs(&list)) {
++        return std::nullopt;
++    }
++    std::optional<in_addr> result;
++    for (ifaddrs *i = list; i != nullptr && !result.has_value(); i = i->ifa_next) {
++        if (i->ifa_addr != nullptr && i->ifa_addr->sa_family == AF_INET && !(i->ifa_flags & IFF_LOOPBACK)
++                && (i->ifa_flags & IFF_UP)) {
++            result = ((sockaddr_in *) i->ifa_addr)->sin_addr;
++        }
++    }
++    freeifaddrs(list);
++    return result;
++}
++
++static std::string address_text(in_addr address) {
++    char text[INET_ADDRSTRLEN] = {};
++    inet_ntop(AF_INET, &address, text, sizeof(text));
++    return text;
++}
++
++static int tcp_connect(uint16_t port) {
++    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
++    sockaddr_in sa = {};
++    sa.sin_family = AF_INET;
++    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    sa.sin_port = htons(port);
++    if (fd < 0 || 0 != ::connect(fd, (sockaddr *) &sa, sizeof(sa))) {
++        if (fd >= 0) {
++            ::close(fd);
++        }
++        return -1;
++    }
++    return fd;
++}
++
++static int tcp_listen(uint16_t *out_port, std::optional<in_addr> address = std::nullopt) {
++    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
++    int one = 1;
++    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++    sockaddr_in sa = {};
++    sa.sin_family = AF_INET;
++    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    if (address.has_value()) {
++        sa.sin_addr = *address;
++    }
++    if (0 != ::bind(fd, (sockaddr *) &sa, sizeof(sa)) || 0 != ::listen(fd, 8)) {
++        ::close(fd);
++        return -1;
++    }
++    socklen_t len = sizeof(sa);
++    getsockname(fd, (sockaddr *) &sa, &len);
++    *out_port = ntohs(sa.sin_port);
++    return fd;
++}
++
++/** SOCKS5 CONNECT to address:port, returns the reply code or -1 on a broken exchange. */
++static int socks5_connect_to(int fd, in_addr address, uint16_t target_port) {
++    uint8_t greeting[] = {0x05, 0x01, 0x00};
++    uint8_t method[2] = {};
++    if (!write_all(fd, greeting, sizeof(greeting)) || !read_exact(fd, method, 2) || method[1] != 0) {
++        return -1;
++    }
++    uint8_t request[10] = {0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, uint8_t(target_port >> 8), uint8_t(target_port)};
++    memcpy(request + 4, &address, 4);
++    uint8_t reply[10] = {};
++    if (!write_all(fd, request, sizeof(request)) || !read_exact(fd, reply, 4)) {
++        return -1;
++    }
++    if (reply[1] == 0 && (reply[3] != 0x01 || !read_exact(fd, reply + 4, 6))) {
++        return -1;
++    }
++    return reply[1];
++}
++
++/** Destination speaking first (like SMTP), then answering one request. */
++class Destination {
++public:
++    bool start() {
++        std::optional<in_addr> address = local_address();
++        if (!address.has_value()) {
++            return false;
++        }
++        m_address = *address;
++        m_fd = tcp_listen(&m_port, address);
++        if (m_fd < 0) {
++            return false;
++        }
++        m_thread = std::thread([this] {
++            int conn = -1;
++            for (int i = 0; i < 100 && conn < 0 && !m_stop; ++i) {
++                if (wait_readable(m_fd, 100ms)) {
++                    conn = ::accept(m_fd, nullptr, nullptr);
++                }
++            }
++            if (conn < 0) {
++                return;
++            }
++            m_accepted = true;
++            write_all(conn, "220 hello\n", 10);
++            char buf[5] = {};
++            if (read_exact(conn, buf, 5)) {
++                std::string answer = "pong:" + std::string(buf, 5);
++                write_all(conn, answer.data(), answer.size());
++            }
++            uint8_t rest[64];
++            wait_readable(conn, 2s);
++            (void) ::read(conn, rest, sizeof(rest));
++            ::close(conn);
++        });
++        return true;
++    }
++    ~Destination() {
++        m_stop = true;
++        if (m_thread.joinable()) {
++            m_thread.join();
++        }
++        if (m_fd >= 0) {
++            ::close(m_fd);
++        }
++    }
++    [[nodiscard]] uint16_t port() const {
++        return m_port;
++    }
++    [[nodiscard]] in_addr address() const {
++        return m_address;
++    }
++    [[nodiscard]] std::string text() const {
++        return address_text(m_address);
++    }
++    std::atomic<bool> m_accepted{false};
++
++private:
++    int m_fd = -1;
++    in_addr m_address{};
++    uint16_t m_port = 0;
++    std::thread m_thread;
++    std::atomic<bool> m_stop{false};
++};
++
++/** An engine with a SOCKS listener bypassing everything to its direct upstream. */
++class Engine {
++public:
++    using Setup = std::function<void(VpnClient *)>;
++
++    // Each engine owns its network manager: the socket manager is tied to one event loop, as each
++    // engine runs in its own process in production.
++    Engine(const char *username, const char *password, Setup setup) {
++        m_parameters = {
++                .ev_loop = m_ev_loop.get(),
++                .network_manager = m_network_manager.get(),
++                .handler = {client_handler, this},
++                .cert_verify_handler = {.func =
++                                                [](auto...) {
++                                                    return 1;
++                                                }},
++        };
++        m_vpn = std::make_unique<VpnClient>(m_parameters);
++        VpnSettings settings = {.handler = {[](void *, VpnEvent, void *) {}, this}};
++        VpnError error = m_vpn->init(&settings);
++        EXPECT_EQ(error.code, VPN_EC_NOERROR) << error.text;
++        if (setup) {
++            setup(m_vpn.get());
++        }
++        m_worker = std::thread([loop = m_ev_loop.get()] {
++            if (0 != vpn_event_loop_run(loop)) {
++                abort();
++            }
++        });
++        VpnError listen_error = {};
++        run_sync([&] {
++            VpnSocksListenerConfig config = {};
++            config.listen_address = sockaddr_from_str("127.0.0.1:0");
++            config.username = username;
++            config.password = password;
++            auto listener = std::make_unique<SocksListener>(&config);
++            SocksListener *raw = listener.get();
++            VpnListenerConfig listener_config = {};
++            listen_error = m_vpn->listen(std::move(listener), &listener_config);
++            if (listen_error.code == VPN_EC_NOERROR) {
++                m_port = raw->get_listen_address().port();
++            }
++        });
++        EXPECT_EQ(listen_error.code, VPN_EC_NOERROR) << listen_error.text;
++    }
++
++    ~Engine() {
++        run_sync([this] {
++            m_vpn->disconnect();
++        });
++        vpn_event_loop_stop(m_ev_loop.get());
++        m_worker.join();
++        m_vpn->finalize_disconnect();
++        m_vpn->deinit();
++    }
++
++    [[nodiscard]] uint16_t port() const {
++        return m_port;
++    }
++
++    std::atomic<int> connect_requests{0};
++    std::function<void(VpnClient *, const VpnConnectRequestEvent *)> on_request;
++
++private:
++    DeclPtr<VpnEventLoop, &vpn_event_loop_destroy> m_ev_loop{vpn_event_loop_create()};
++    DeclPtr<VpnNetworkManager, &vpn_network_manager_destroy> m_network_manager{vpn_network_manager_get()};
++    vpn_client::Parameters m_parameters{};
++    std::unique_ptr<VpnClient> m_vpn;
++    std::thread m_worker;
++    uint16_t m_port = 0;
++
++    static void client_handler(void *arg, vpn_client::Event what, void *data) {
++        auto *self = (Engine *) arg;
++        if (what == vpn_client::EVENT_CONNECT_REQUEST) {
++            auto *event = (VpnConnectRequestEvent *) data;
++            self->connect_requests.fetch_add(1);
++            if (self->on_request) {
++                self->on_request(self->m_vpn.get(), event);
++            }
++            self->m_vpn->complete_connect_request(event->id, VPN_CA_FORCE_BYPASS);
++        }
++    }
++
++    void run_sync(std::function<void()> f) {
++        vpn_event_loop_dispatch_sync(
++                m_ev_loop.get(),
++                [](void *arg) {
++                    (*(std::function<void()> *) arg)();
++                },
++                &f);
++    }
++};
++
++class ViaProxyTest : public ::testing::Test {
++public:
++    static void SetUpTestSuite() {
++        signal(SIGPIPE, SIG_IGN);
++        Logger::set_log_level(LOG_LEVEL_DEBUG);
++    }
++
++    static Engine::Setup via(
++            uint16_t proxy_port, std::string destinations, std::string username = {}, std::string password = {}) {
++        return [=](VpnClient *vpn) {
++            vpn->via_proxies.push_back({SocketAddress("127.0.0.1", proxy_port), username, password});
++            vpn->domain_filter.set_via_targets({destinations});
++        };
++    }
++
++    /** Talk to the destination through engine A, return what came back. */
++    static std::string exchange(uint16_t engine_port, const Destination &destination, int *reply_code = nullptr) {
++        int fd = tcp_connect(engine_port);
++        if (fd < 0) {
++            return "<no connection>";
++        }
++        int code = socks5_connect_to(fd, destination.address(), destination.port());
++        if (reply_code != nullptr) {
++            *reply_code = code;
++        }
++        std::string result;
++        char banner[10] = {};
++        char answer[10] = {};
++        if (code == 0 && read_exact(fd, banner, sizeof(banner)) && write_all(fd, "ping!", 5)
++                && read_exact(fd, answer, sizeof(answer))) {
++            result = std::string(banner, sizeof(banner)) + std::string(answer, sizeof(answer));
++        }
++        ::close(fd);
++        return result;
++    }
++};
++
++TEST_F(ViaProxyTest, DestinationGoesThroughTheProxy) {
++    Destination destination;
++    if (!destination.start()) {
++        GTEST_SKIP() << "no non-loopback IPv4 address to listen on";
++    }
++    Engine b(nullptr, nullptr, nullptr);
++    Engine a(nullptr, nullptr, via(b.port(), destination.text()));
++
++    EXPECT_EQ(exchange(a.port(), destination), "220 hello\npong:ping!");
++    EXPECT_EQ(a.connect_requests.load(), 1);
++    EXPECT_EQ(b.connect_requests.load(), 1) << "the connection did not pass through the via proxy";
++}
++
++TEST_F(ViaProxyTest, OtherDestinationsStayDirect) {
++    Destination destination;
++    if (!destination.start()) {
++        GTEST_SKIP() << "no non-loopback IPv4 address to listen on";
++    }
++    Engine b(nullptr, nullptr, nullptr);
++    Engine a(nullptr, nullptr, via(b.port(), "203.0.113.0/24 example.org"));
++
++    EXPECT_EQ(exchange(a.port(), destination), "220 hello\npong:ping!");
++    EXPECT_EQ(b.connect_requests.load(), 0);
++}
++
++TEST_F(ViaProxyTest, ProxyWithCredentials) {
++    Destination destination;
++    if (!destination.start()) {
++        GTEST_SKIP() << "no non-loopback IPv4 address to listen on";
++    }
++    Engine b("netlane", "per-session-secret", nullptr);
++    Engine a(nullptr, nullptr, via(b.port(), destination.text(), "netlane", "per-session-secret"));
++
++    EXPECT_EQ(exchange(a.port(), destination), "220 hello\npong:ping!");
++    EXPECT_EQ(b.connect_requests.load(), 1);
++}
++
++TEST_F(ViaProxyTest, WrongCredentialsFailClosed) {
++    Destination destination;
++    if (!destination.start()) {
++        GTEST_SKIP() << "no non-loopback IPv4 address to listen on";
++    }
++    Engine b("netlane", "right", nullptr);
++    Engine a(nullptr, nullptr, via(b.port(), destination.text(), "netlane", "wrong"));
++
++    int code = -1;
++    EXPECT_EQ(exchange(a.port(), destination, &code), "");
++    EXPECT_NE(code, 0);
++    EXPECT_EQ(b.connect_requests.load(), 0);
++    EXPECT_FALSE(destination.m_accepted.load()) << "a failed via must not fall back to a direct connection";
++}
++
++TEST_F(ViaProxyTest, ProxyDownFailsClosed) {
++    Destination destination;
++    if (!destination.start()) {
++        GTEST_SKIP() << "no non-loopback IPv4 address to listen on";
++    }
++    uint16_t dead_port = 0;
++    int dead = tcp_listen(&dead_port);
++    ::close(dead);
++    Engine a(nullptr, nullptr, via(dead_port, destination.text()));
++
++    int code = -1;
++    EXPECT_EQ(exchange(a.port(), destination, &code), "");
++    EXPECT_NE(code, 0);
++    EXPECT_FALSE(destination.m_accepted.load());
++}
++
++TEST_F(ViaProxyTest, ApplicationFlowGoesThroughTheProxy) {
++    Destination destination;
++    if (!destination.start()) {
++        GTEST_SKIP() << "no non-loopback IPv4 address to listen on";
++    }
++    Engine b(nullptr, nullptr, nullptr);
++    Engine a(nullptr, nullptr, [&](VpnClient *vpn) {
++        vpn->via_proxies.push_back({SocketAddress("127.0.0.1", b.port()), "", ""});
++        vpn->domain_filter.set_via_targets({""});
++    });
++    // What the connect-request handler does for an application assigned to a target.
++    a.on_request = [](VpnClient *vpn, const VpnConnectRequestEvent *event) {
++        vpn->via_flows.add(SocketAddress(event->src), SocketAddress(event->dst->addr), event->proto, 0);
++    };
++
++    EXPECT_EQ(exchange(a.port(), destination), "220 hello\npong:ping!");
++    EXPECT_EQ(b.connect_requests.load(), 1);
++}
++
++#endif // _WIN32
+diff --git a/core/test/test_via_routes.cpp b/core/test/test_via_routes.cpp
+new file mode 100644
+index 0000000..a69793f
+--- /dev/null
++++ b/core/test/test_via_routes.cpp
+@@ -0,0 +1,52 @@
++#include <gtest/gtest.h>
++
++#include "vpn/internal/via_routes.h"
++
++using namespace ag;
++
++TEST(ViaFlows, FindByFlowUntilExpiry) {
++    ViaFlows flows;
++    auto now = ViaFlows::Clock::now();
++    SocketAddress src("10.255.0.2:50000");
++    SocketAddress dst("149.154.167.50:443");
++    flows.add(src, dst, 6, 1, now);
++    EXPECT_EQ(flows.find(src, dst, 6, now), std::optional<size_t>(1));
++    EXPECT_EQ(flows.find(src, dst, 17, now), std::nullopt);
++    EXPECT_EQ(flows.find(SocketAddress("10.255.0.2:50001"), dst, 6, now), std::nullopt);
++    EXPECT_EQ(flows.find(src, dst, 6, now + ViaFlows::TTL), std::nullopt);
++
++    flows.add(src, dst, 6, 0, now);
++    EXPECT_EQ(flows.find(src, dst, 6, now), std::optional<size_t>(0));
++    flows.clear();
++    EXPECT_EQ(flows.find(src, dst, 6, now), std::nullopt);
++}
++
++TEST(ViaFlows, KeysTellAddressesAndPortsApart) {
++    ViaFlows flows;
++    auto now = ViaFlows::Clock::now();
++    flows.add(SocketAddress("10.0.0.1:1000"), SocketAddress("10.0.0.2:443"), 6, 1, now);
++    flows.add(SocketAddress("10.0.0.1:1001"), SocketAddress("10.0.0.2:443"), 6, 2, now);
++    flows.add(SocketAddress("[2001:db8::1]:1000"), SocketAddress("[2001:db8::2]:443"), 6, 3, now);
++    EXPECT_EQ(flows.size(), 3u);
++    EXPECT_EQ(flows.find(SocketAddress("10.0.0.1:1000"), SocketAddress("10.0.0.2:443"), 6, now),
++            std::optional<size_t>(1));
++    EXPECT_EQ(flows.find(SocketAddress("10.0.0.1:1001"), SocketAddress("10.0.0.2:443"), 6, now),
++            std::optional<size_t>(2));
++    EXPECT_EQ(flows.find(SocketAddress("10.0.0.2:443"), SocketAddress("10.0.0.1:1000"), 6, now), std::nullopt);
++}
++
++TEST(ViaFlows, Bounded) {
++    ViaFlows flows;
++    auto now = ViaFlows::Clock::now();
++    SocketAddress dst("1.1.1.1:443");
++    for (size_t i = 0; i < ViaFlows::MAX_FLOWS + 100; ++i) {
++        flows.add(SocketAddress("10.0.0.1", uint16_t(1 + i % 60000)), SocketAddress("1.1.1.1", uint16_t(1 + i / 60000)),
++                6, 0, now);
++    }
++    EXPECT_LE(flows.size(), ViaFlows::MAX_FLOWS);
++    // Expired flows make room first.
++    for (size_t i = 0; i < 10; ++i) {
++        flows.add(SocketAddress("10.0.0.2", uint16_t(1 + i)), dst, 6, 0, now + ViaFlows::TTL);
++    }
++    EXPECT_EQ(flows.size(), 10u);
++}
+diff --git a/net/CMakeLists.txt b/net/CMakeLists.txt
+index af2d96b..446935e 100644
+--- a/net/CMakeLists.txt
++++ b/net/CMakeLists.txt
+@@ -33,6 +33,7 @@ set(SOURCE_FILES
+         ${NET_SOURCE_DIR}/tls_client_random_auth_key.cpp
+         ${NET_SOURCE_DIR}/quic_connector.cpp
+         ${NET_SOURCE_DIR}/system_route.cpp
++        ${NET_SOURCE_DIR}/socks5_client.cpp
+     )
+ 
+ if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL iOS)
+@@ -125,5 +126,6 @@ add_unit_test(test_dns_utils "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
+ add_unit_test(test_tls_serialize "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
+ add_unit_test(test_net_utils "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
+ add_unit_test(test_system_route "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
++add_unit_test(test_socks5_client "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
+ add_unit_test(test_tls_client_random_auth_key "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
+ add_unit_test(test_network_manager "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
+diff --git a/net/include/net/socks5_client.h b/net/include/net/socks5_client.h
+new file mode 100644
+index 0000000..4444eb2
+--- /dev/null
++++ b/net/include/net/socks5_client.h
+@@ -0,0 +1,75 @@
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include "common/defs.h"
++#include "common/socket_address.h"
++
++namespace ag {
++
++/**
++ * Netlane: client side of a SOCKS5 CONNECT handshake (RFC 1928, username/password per RFC 1929).
++ * Pure state machine without I/O: the caller writes what `start()` and `feed()` return and feeds
++ * every byte received from the proxy until the handshake is done or has failed.
++ */
++class Socks5ClientHandshake {
++public:
++    enum Status {
++        NEED_MORE, ///< All of the chunk was consumed, more bytes are needed
++        SEND,      ///< All of the chunk was consumed, `out` must be written to the proxy
++        DONE,      ///< The proxy connected to the target, `consumed` bytes of the chunk belonged to the handshake
++        FAILED,    ///< The handshake failed, see `error`
++    };
++
++    struct Step {
++        Status status = NEED_MORE;
++        std::vector<uint8_t> out;
++        size_t consumed = 0;
++        std::string error;
++    };
++
++    /**
++     * @param target IPv4 or IPv6 address the proxy must connect to
++     * @param username Empty for no authentication, otherwise 1..255 bytes
++     * @param password Used only with a username, 1..255 bytes
++     */
++    Socks5ClientHandshake(const SocketAddress &target, std::string username, std::string password);
++
++    /** The greeting to write right after the TCP connection to the proxy is established. */
++    [[nodiscard]] std::vector<uint8_t> start();
++
++    /** Process a chunk received from the proxy. */
++    [[nodiscard]] Step feed(Uint8View chunk);
++
++    [[nodiscard]] bool done() const {
++        return m_phase == PHASE_DONE;
++    }
++
++    /** Whether the credentials and the target are usable for a handshake. */
++    [[nodiscard]] static bool valid_parameters(
++            const SocketAddress &target, std::string_view username, std::string_view password);
++
++private:
++    enum Phase {
++        PHASE_GREETING,
++        PHASE_METHOD,
++        PHASE_AUTH,
++        PHASE_CONNECT,
++        PHASE_DONE,
++        PHASE_FAILED,
++    };
++
++    SocketAddress m_target;
++    std::string m_username;
++    std::string m_password;
++    Phase m_phase = PHASE_GREETING;
++    std::vector<uint8_t> m_buffer;
++
++    [[nodiscard]] std::vector<uint8_t> auth_request() const;
++    [[nodiscard]] std::vector<uint8_t> connect_request() const;
++    Step fail(std::string error);
++};
++
++} // namespace ag
+diff --git a/net/src/socks5_client.cpp b/net/src/socks5_client.cpp
+new file mode 100644
+index 0000000..13968d7
+--- /dev/null
++++ b/net/src/socks5_client.cpp
+@@ -0,0 +1,182 @@
++#include "net/socks5_client.h"
++
++#include <utility>
++
++namespace ag {
++
++static constexpr uint8_t SOCKS5_VERSION = 0x05;
++static constexpr uint8_t AUTH_VERSION = 0x01;
++static constexpr uint8_t METHOD_NO_AUTH = 0x00;
++static constexpr uint8_t METHOD_USERNAME_PASSWORD = 0x02;
++static constexpr uint8_t METHOD_NONE_ACCEPTABLE = 0xff;
++static constexpr uint8_t CMD_CONNECT = 0x01;
++static constexpr uint8_t ATYP_IPV4 = 0x01;
++static constexpr uint8_t ATYP_DOMAIN = 0x03;
++static constexpr uint8_t ATYP_IPV6 = 0x04;
++static constexpr size_t MAX_CREDENTIAL_LENGTH = 255;
++
++static const char *reply_text(uint8_t code) {
++    switch (code) {
++    case 0x01:
++        return "general SOCKS server failure";
++    case 0x02:
++        return "connection not allowed by ruleset";
++    case 0x03:
++        return "network unreachable";
++    case 0x04:
++        return "host unreachable";
++    case 0x05:
++        return "connection refused";
++    case 0x06:
++        return "TTL expired";
++    case 0x07:
++        return "command not supported";
++    case 0x08:
++        return "address type not supported";
++    default:
++        return "unknown error";
++    }
++}
++
++Socks5ClientHandshake::Socks5ClientHandshake(const SocketAddress &target, std::string username, std::string password)
++        : m_target(target)
++        , m_username(std::move(username))
++        , m_password(std::move(password)) {
++}
++
++bool Socks5ClientHandshake::valid_parameters(
++        const SocketAddress &target, std::string_view username, std::string_view password) {
++    if (!target.valid() || (!target.is_ipv4() && !target.is_ipv6()) || target.port() == 0) {
++        return false;
++    }
++    if (username.empty()) {
++        return password.empty();
++    }
++    return username.size() <= MAX_CREDENTIAL_LENGTH && !password.empty() && password.size() <= MAX_CREDENTIAL_LENGTH;
++}
++
++std::vector<uint8_t> Socks5ClientHandshake::start() {
++    m_phase = PHASE_METHOD;
++    m_buffer.clear();
++    if (m_username.empty()) {
++        return {SOCKS5_VERSION, 1, METHOD_NO_AUTH};
++    }
++    return {SOCKS5_VERSION, 1, METHOD_USERNAME_PASSWORD};
++}
++
++std::vector<uint8_t> Socks5ClientHandshake::auth_request() const {
++    std::vector<uint8_t> out;
++    out.reserve(3 + m_username.size() + m_password.size());
++    out.push_back(AUTH_VERSION);
++    out.push_back(uint8_t(m_username.size()));
++    out.insert(out.end(), m_username.begin(), m_username.end());
++    out.push_back(uint8_t(m_password.size()));
++    out.insert(out.end(), m_password.begin(), m_password.end());
++    return out;
++}
++
++std::vector<uint8_t> Socks5ClientHandshake::connect_request() const {
++    SocketAddress target = m_target;
++    Uint8View addr = target.addr();
++    std::vector<uint8_t> out{SOCKS5_VERSION, CMD_CONNECT, 0x00, addr.size() == 4 ? ATYP_IPV4 : ATYP_IPV6};
++    out.insert(out.end(), addr.begin(), addr.end());
++    uint16_t port = target.port();
++    out.push_back(uint8_t(port >> 8));
++    out.push_back(uint8_t(port & 0xff));
++    return out;
++}
++
++Socks5ClientHandshake::Step Socks5ClientHandshake::fail(std::string error) {
++    m_phase = PHASE_FAILED;
++    m_buffer.clear();
++    return {.status = FAILED, .error = std::move(error)};
++}
++
++Socks5ClientHandshake::Step Socks5ClientHandshake::feed(Uint8View chunk) {
++    if (m_phase == PHASE_GREETING) {
++        return fail("data before the greeting");
++    }
++    if (m_phase == PHASE_DONE || m_phase == PHASE_FAILED) {
++        return fail("data after the handshake");
++    }
++
++    size_t before = m_buffer.size();
++    m_buffer.insert(m_buffer.end(), chunk.begin(), chunk.end());
++
++    switch (m_phase) {
++    case PHASE_METHOD: {
++        if (m_buffer.size() < 2) {
++            return {.status = NEED_MORE, .consumed = chunk.size()};
++        }
++        if (m_buffer[0] != SOCKS5_VERSION) {
++            return fail("not a SOCKS5 proxy");
++        }
++        uint8_t method = m_buffer[1];
++        uint8_t expected = m_username.empty() ? METHOD_NO_AUTH : METHOD_USERNAME_PASSWORD;
++        if (method == METHOD_NONE_ACCEPTABLE || method != expected) {
++            return fail("the proxy rejected the authentication method");
++        }
++        m_buffer.erase(m_buffer.begin(), m_buffer.begin() + 2);
++        if (!m_buffer.empty()) {
++            return fail("unexpected data after the method selection");
++        }
++        if (method == METHOD_USERNAME_PASSWORD) {
++            m_phase = PHASE_AUTH;
++            return {.status = SEND, .out = auth_request(), .consumed = chunk.size()};
++        }
++        m_phase = PHASE_CONNECT;
++        return {.status = SEND, .out = connect_request(), .consumed = chunk.size()};
++    }
++    case PHASE_AUTH: {
++        if (m_buffer.size() < 2) {
++            return {.status = NEED_MORE, .consumed = chunk.size()};
++        }
++        if (m_buffer[0] != AUTH_VERSION || m_buffer[1] != 0x00) {
++            return fail("the proxy rejected the credentials");
++        }
++        m_buffer.erase(m_buffer.begin(), m_buffer.begin() + 2);
++        if (!m_buffer.empty()) {
++            return fail("unexpected data after the authentication");
++        }
++        m_phase = PHASE_CONNECT;
++        return {.status = SEND, .out = connect_request(), .consumed = chunk.size()};
++    }
++    case PHASE_CONNECT: {
++        if (m_buffer.size() < 5) {
++            return {.status = NEED_MORE, .consumed = chunk.size()};
++        }
++        if (m_buffer[0] != SOCKS5_VERSION) {
++            return fail("malformed connect reply");
++        }
++        if (m_buffer[1] != 0x00) {
++            return fail(std::string("the proxy failed to connect: ") + reply_text(m_buffer[1]));
++        }
++        size_t length = 0;
++        switch (m_buffer[3]) {
++        case ATYP_IPV4:
++            length = 4 + 4 + 2;
++            break;
++        case ATYP_IPV6:
++            length = 4 + 16 + 2;
++            break;
++        case ATYP_DOMAIN:
++            length = 4 + 1 + m_buffer[4] + 2;
++            break;
++        default:
++            return fail("malformed connect reply address");
++        }
++        if (m_buffer.size() < length) {
++            return {.status = NEED_MORE, .consumed = chunk.size()};
++        }
++        m_phase = PHASE_DONE;
++        // Bytes past the reply are the target's data and stay with the caller.
++        size_t consumed = length > before ? length - before : 0;
++        m_buffer.clear();
++        return {.status = DONE, .consumed = consumed};
++    }
++    default:
++        return fail("unexpected handshake state");
++    }
++}
++
++} // namespace ag
+diff --git a/net/test/test_socks5_client.cpp b/net/test/test_socks5_client.cpp
+new file mode 100644
+index 0000000..6f94503
+--- /dev/null
++++ b/net/test/test_socks5_client.cpp
+@@ -0,0 +1,108 @@
++#include <vector>
++
++#include <gtest/gtest.h>
++
++#include "net/socks5_client.h"
++
++using namespace ag;
++using Bytes = std::vector<uint8_t>;
++
++static Uint8View view(const Bytes &bytes) {
++    return {bytes.data(), bytes.size()};
++}
++
++TEST(Socks5Client, NoAuthConnectByIpv4) {
++    Socks5ClientHandshake hs(SocketAddress("203.0.113.7:443"), "", "");
++    EXPECT_EQ(hs.start(), (Bytes{5, 1, 0}));
++
++    auto step = hs.feed(view({5, 0}));
++    ASSERT_EQ(step.status, Socks5ClientHandshake::SEND);
++    EXPECT_EQ(step.out, (Bytes{5, 1, 0, 1, 203, 0, 113, 7, 0x01, 0xbb}));
++    EXPECT_EQ(step.consumed, 2u);
++
++    // The reply arrives in pieces, the target's first bytes follow it in the same segment.
++    step = hs.feed(view({5, 0, 0}));
++    EXPECT_EQ(step.status, Socks5ClientHandshake::NEED_MORE);
++    EXPECT_EQ(step.consumed, 3u);
++    step = hs.feed(view({1, 127, 0, 0, 1, 0x1f, 0x90, 'S', 'S', 'H'}));
++    ASSERT_EQ(step.status, Socks5ClientHandshake::DONE);
++    EXPECT_EQ(step.consumed, 7u);
++    EXPECT_TRUE(hs.done());
++}
++
++TEST(Socks5Client, Ipv6TargetAndDomainBoundAddress) {
++    Socks5ClientHandshake hs(SocketAddress("[2001:db8::1]:80"), "", "");
++    (void) hs.start();
++    auto step = hs.feed(view({5, 0}));
++    ASSERT_EQ(step.status, Socks5ClientHandshake::SEND);
++    ASSERT_EQ(step.out.size(), 4u + 16 + 2);
++    EXPECT_EQ(step.out[3], 4);
++    EXPECT_EQ(step.out[4], 0x20);
++    EXPECT_EQ(step.out[20], 0);
++    EXPECT_EQ(step.out[21], 80);
++
++    step = hs.feed(view({5, 0, 0, 3, 4, 'h', 'o', 's', 't', 0, 80}));
++    ASSERT_EQ(step.status, Socks5ClientHandshake::DONE);
++    EXPECT_EQ(step.consumed, 11u);
++}
++
++TEST(Socks5Client, UsernamePassword) {
++    Socks5ClientHandshake hs(SocketAddress("198.51.100.1:8443"), "nl", "s3cret");
++    EXPECT_EQ(hs.start(), (Bytes{5, 1, 2}));
++    auto step = hs.feed(view({5, 2}));
++    ASSERT_EQ(step.status, Socks5ClientHandshake::SEND);
++    EXPECT_EQ(step.out, (Bytes{1, 2, 'n', 'l', 6, 's', '3', 'c', 'r', 'e', 't'}));
++    step = hs.feed(view({1, 0}));
++    ASSERT_EQ(step.status, Socks5ClientHandshake::SEND);
++    EXPECT_EQ(step.out[1], 1);
++    step = hs.feed(view({5, 0, 0, 1, 0, 0, 0, 0, 0, 0}));
++    EXPECT_EQ(step.status, Socks5ClientHandshake::DONE);
++}
++
++TEST(Socks5Client, Failures) {
++    {
++        Socks5ClientHandshake hs(SocketAddress("198.51.100.1:443"), "nl", "pw");
++        (void) hs.start();
++        EXPECT_EQ(hs.feed(view({5, 0xff})).status, Socks5ClientHandshake::FAILED);
++    }
++    {
++        // A proxy that skips authentication we asked for is not the one we expect.
++        Socks5ClientHandshake hs(SocketAddress("198.51.100.1:443"), "nl", "pw");
++        (void) hs.start();
++        EXPECT_EQ(hs.feed(view({5, 0})).status, Socks5ClientHandshake::FAILED);
++    }
++    {
++        Socks5ClientHandshake hs(SocketAddress("198.51.100.1:443"), "nl", "pw");
++        (void) hs.start();
++        (void) hs.feed(view({5, 2}));
++        EXPECT_EQ(hs.feed(view({1, 1})).status, Socks5ClientHandshake::FAILED);
++    }
++    {
++        Socks5ClientHandshake hs(SocketAddress("198.51.100.1:443"), "", "");
++        (void) hs.start();
++        (void) hs.feed(view({5, 0}));
++        auto step = hs.feed(view({5, 5, 0, 1, 0, 0, 0, 0, 0, 0}));
++        EXPECT_EQ(step.status, Socks5ClientHandshake::FAILED);
++        EXPECT_NE(step.error.find("connection refused"), std::string::npos);
++    }
++    {
++        Socks5ClientHandshake hs(SocketAddress("198.51.100.1:443"), "", "");
++        (void) hs.start();
++        EXPECT_EQ(hs.feed(view({4, 0})).status, Socks5ClientHandshake::FAILED);
++        EXPECT_EQ(hs.feed(view({5, 0})).status, Socks5ClientHandshake::FAILED);
++    }
++    {
++        Socks5ClientHandshake hs(SocketAddress("198.51.100.1:443"), "", "");
++        EXPECT_EQ(hs.feed(view({5, 0})).status, Socks5ClientHandshake::FAILED);
++    }
++}
++
++TEST(Socks5Client, ValidParameters) {
++    EXPECT_TRUE(Socks5ClientHandshake::valid_parameters(SocketAddress("1.2.3.4:80"), "", ""));
++    EXPECT_TRUE(Socks5ClientHandshake::valid_parameters(SocketAddress("1.2.3.4:80"), "u", "p"));
++    EXPECT_FALSE(Socks5ClientHandshake::valid_parameters(SocketAddress("1.2.3.4:80"), "", "p"));
++    EXPECT_FALSE(Socks5ClientHandshake::valid_parameters(SocketAddress("1.2.3.4:80"), "u", ""));
++    EXPECT_FALSE(Socks5ClientHandshake::valid_parameters(SocketAddress("1.2.3.4:80"), std::string(256, 'u'), "p"));
++    EXPECT_FALSE(Socks5ClientHandshake::valid_parameters(SocketAddress("1.2.3.4:0"), "", ""));
++    EXPECT_FALSE(Socks5ClientHandshake::valid_parameters(SocketAddress(), "", ""));
++}
+diff --git a/trusttunnel/CMakeLists.txt b/trusttunnel/CMakeLists.txt
+index 2700469..6f48728 100644
+--- a/trusttunnel/CMakeLists.txt
++++ b/trusttunnel/CMakeLists.txt
+@@ -24,6 +24,7 @@ endif (MSVC)
+ 
+ set(SOURCE_FILES
+         src/application_routes.cpp
++        src/via_routes.cpp
+         src/config.cpp
+         src/client.cpp
+         src/utils.cpp
+@@ -339,3 +340,4 @@ add_unit_test(test_trusttunnel_config "${TEST_DIR}" "" TRUE TRUE)
+ 
+ add_unit_test(test_application_routes "${TEST_DIR}" "" TRUE TRUE)
+ add_unit_test(test_coexistence "${TEST_DIR}" "" TRUE TRUE)
++add_unit_test(test_via "${TEST_DIR}" "" TRUE TRUE)
+diff --git a/trusttunnel/include/vpn/trusttunnel/application_routes.h b/trusttunnel/include/vpn/trusttunnel/application_routes.h
+index ed454cd..6637aaf 100644
+--- a/trusttunnel/include/vpn/trusttunnel/application_routes.h
++++ b/trusttunnel/include/vpn/trusttunnel/application_routes.h
+@@ -21,6 +21,9 @@ bool valid_process_name(std::string_view name);
+ bool application_paths_equal(std::string_view first, std::string_view second);
+ bool application_names_equal(std::string_view first, std::string_view second);
+ VpnConnectAction application_route(const std::vector<ApplicationRule> &rules, const std::optional<std::string> &owner);
++// Netlane: index of the first via target listing the owner, if the owner is known.
++std::optional<size_t> via_application_target(
++        const std::vector<std::vector<ApplicationRule>> &targets, const std::optional<std::string> &owner);
+ std::optional<std::string> application_for_connection(
+         const sockaddr *source, const sockaddr *destination, int protocol);
+ 
+diff --git a/trusttunnel/include/vpn/trusttunnel/client.h b/trusttunnel/include/vpn/trusttunnel/client.h
+index 321df37..8511a7a 100644
+--- a/trusttunnel/include/vpn/trusttunnel/client.h
++++ b/trusttunnel/include/vpn/trusttunnel/client.h
+@@ -112,6 +112,8 @@ private:
+     std::atomic<Vpn *> m_vpn = nullptr;
+     TrustTunnelConfig m_config;
+     std::shared_ptr<const std::vector<ApplicationRule>> m_application_rules;
++    // Netlane: applications of each via target, by target index
++    std::shared_ptr<const std::vector<std::vector<ApplicationRule>>> m_via_applications;
+     std::thread m_loop_thread;
+     DeclPtr<VpnEventLoop, &vpn_event_loop_destroy> m_extra_loop = nullptr;
+     std::unique_ptr<ag::VpnOsTunnel> m_tunnel = nullptr;
+diff --git a/trusttunnel/include/vpn/trusttunnel/config.h b/trusttunnel/include/vpn/trusttunnel/config.h
+index e0eaef6..4c372b9 100644
+--- a/trusttunnel/include/vpn/trusttunnel/config.h
++++ b/trusttunnel/include/vpn/trusttunnel/config.h
+@@ -62,6 +62,15 @@ struct TrustTunnelConfig {
+ 
+     using Listener = std::variant<SocksListener, TunListener>;
+ 
++    /// Netlane: destinations and applications carried by a local SOCKS5 proxy (another engine)
++    struct Via {
++        std::string socks; ///< loopback IP:port of the proxy
++        std::string username;
++        std::string password;
++        std::vector<std::string> destinations;
++        std::vector<ApplicationRule> applications; ///< matched like `application_rules`, action unused
++    };
++
+     ag::LogLevel loglevel = ag::LOG_LEVEL_INFO;
+     ag::VpnMode mode = ag::VPN_MODE_GENERAL;
+     bool killswitch_enabled = false;
+@@ -75,6 +84,7 @@ struct TrustTunnelConfig {
+     std::string log_file_path;
+     std::string exclusions;
+     std::vector<ApplicationRule> application_rules;
++    std::vector<Via> via; // Netlane
+     std::optional<std::string> ssl_session_storage_path;
+     std::vector<std::string> legacy_dns_upstreams;
+     Location location;
+diff --git a/trusttunnel/src/client.cpp b/trusttunnel/src/client.cpp
+index 4bfa512..57d73ac 100644
+--- a/trusttunnel/src/client.cpp
++++ b/trusttunnel/src/client.cpp
+@@ -13,6 +13,7 @@
+ #include "net/utils.h"
+ #include "vpn/trusttunnel/client.h"
+ #include "vpn/trusttunnel/config.h"
++#include "vpn/via.h"
+ #include "vpn/vpn.h"
+ 
+ namespace ag {
+@@ -22,6 +23,11 @@ TrustTunnelClient::TrustTunnelClient(TrustTunnelConfig &&config, VpnCallbacks &&
+         , m_extra_loop(vpn_event_loop_create())
+         , m_callbacks(std::move(callbacks)) {
+     m_application_rules = std::make_shared<const std::vector<ApplicationRule>>(m_config.application_rules);
++    std::vector<std::vector<ApplicationRule>> via_applications;
++    for (const TrustTunnelConfig::Via &via : m_config.via) {
++        via_applications.push_back(via.applications);
++    }
++    m_via_applications = std::make_shared<const std::vector<std::vector<ApplicationRule>>>(std::move(via_applications));
+     if (!m_config.log_file_path.empty()) {
+         m_logfile_handler.emplace(m_config.log_file_path);
+         m_logtofile.emplace(m_logfile_handler->get_file());
+@@ -132,6 +138,22 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_impl(
+         return make_error(ConnectResultError{}, "Failed on create VPN instance");
+     }
+ 
++    if (!m_config.via.empty()) {
++        std::vector<VpnViaTarget> targets;
++        for (const TrustTunnelConfig::Via &via : m_config.via) {
++            std::string destinations;
++            for (const std::string &destination : via.destinations) {
++                destinations.append(destination);
++                destinations.push_back(' ');
++            }
++            targets.push_back({SocketAddress(via.socks), via.username, via.password, std::move(destinations)});
++        }
++        if (!vpn_set_via_targets(m_vpn, targets)) {
++            disconnect();
++            return make_error(ConnectResultError{}, "Failed to set via targets");
++        }
++    }
++
+     auto r = vpn_runner(std::move(listener_settings), options);
+ 
+     if (r) {
+@@ -536,6 +558,7 @@ void TrustTunnelClient::vpn_handler(void *, VpnEvent what, void *data) {
+             VpnConnectionInfo *info;
+             Vpn *vpn;
+             std::shared_ptr<const std::vector<ApplicationRule>> rules;
++            std::shared_ptr<const std::vector<std::vector<ApplicationRule>>> via_applications;
+             SocketAddress source;
+             SocketAddress destination;
+             int protocol;
+@@ -548,6 +571,7 @@ void TrustTunnelClient::vpn_handler(void *, VpnEvent what, void *data) {
+         task_context->info = info;
+         task_context->vpn = m_vpn;
+         task_context->rules = m_application_rules;
++        task_context->via_applications = m_via_applications;
+         if (event->src != nullptr) {
+             task_context->source = SocketAddress(event->src);
+         }
+@@ -566,10 +590,26 @@ void TrustTunnelClient::vpn_handler(void *, VpnEvent what, void *data) {
+                                     if (context->vpn) {
+                                         // DNS (port 53) stays with the engine's DNS handler: the resolver asks for
+                                         // every application, and the handler picks the upstream itself.
+-                                        if (!context->rules->empty() && context->destination.port() != 53) {
+-                                            info->action = application_route(*context->rules,
++                                        bool via_apps =
++                                                std::ranges::any_of(*context->via_applications, [](const auto &apps) {
++                                                    return !apps.empty();
++                                                });
++                                        if ((!context->rules->empty() || via_apps)
++                                                && context->destination.port() != 53) {
++                                            std::optional<std::string> owner =
+                                                     application_for_connection(context->source.c_sockaddr(),
+-                                                            context->destination.c_sockaddr(), context->protocol));
++                                                            context->destination.c_sockaddr(), context->protocol);
++                                            std::optional<size_t> via = via_apps
++                                                    ? via_application_target(*context->via_applications, owner)
++                                                    : std::nullopt;
++                                            if (via.has_value()) {
++                                                // Netlane: the direct upstream hands the flow to the target's proxy.
++                                                vpn_via_add_flow(context->vpn, context->source, context->destination,
++                                                        context->protocol, *via);
++                                                info->action = VPN_CA_FORCE_BYPASS;
++                                            } else if (!context->rules->empty()) {
++                                                info->action = application_route(*context->rules, owner);
++                                            }
+                                         }
+                                         vpn_complete_connect_request(context->vpn, info);
+                                     }
+diff --git a/trusttunnel/src/config.cpp b/trusttunnel/src/config.cpp
+index a123e17..f4142c9 100644
+--- a/trusttunnel/src/config.cpp
++++ b/trusttunnel/src/config.cpp
+@@ -1,4 +1,5 @@
+ #include <algorithm>
++#include <cctype>
+ #include <common/logger.h>
+ #include <cstdio>
+ #include <functional>
+@@ -16,6 +17,7 @@
+ #include "net/system_route.h"
+ #include "net/tls.h"
+ #include "utils.h"
++#include "vpn/internal/domain_filter.h"
+ #include "vpn/trusttunnel/config.h"
+ #include "vpn/utils.h"
+ 
+@@ -451,6 +453,108 @@ static std::optional<TrustTunnelConfig::Listener> build_listener_config(const to
+     return tun;
+ }
+ 
++// Netlane: `[[via]]` tables, see `TrustTunnelConfig::Via`.
++static std::optional<std::vector<TrustTunnelConfig::Via>> build_via(const toml::array *tables) {
++    static constexpr size_t MAX_VIA = 16;
++    static constexpr size_t MAX_VIA_DESTINATIONS = 256;
++    static constexpr size_t MAX_VIA_APPLICATIONS = 100;
++    if (tables == nullptr || tables->size() > MAX_VIA) {
++        errlog(g_logger, "via must be an array of at most {} tables", MAX_VIA);
++        return std::nullopt;
++    }
++    std::vector<TrustTunnelConfig::Via> result;
++    for (const auto &entry : *tables) {
++        const auto *table = entry.as_table();
++        if (table == nullptr) {
++            errlog(g_logger, "via entries must be tables");
++            return std::nullopt;
++        }
++        for (const auto &[key, value] : *table) {
++            static constexpr std::string_view KNOWN[] = {
++                    "socks", "username", "password", "destinations", "applications"};
++            if (std::ranges::find(KNOWN, key.str()) == std::end(KNOWN)) {
++                errlog(g_logger, "via: unknown key {}", key.str());
++                return std::nullopt;
++            }
++        }
++        TrustTunnelConfig::Via via;
++        via.socks = (*table)["socks"].value_or<std::string>("");
++        SocketAddress proxy(via.socks);
++        if (!proxy.valid() || proxy.port() == 0 || !proxy.is_loopback()) {
++            errlog(g_logger, "via: socks must be a loopback IP:port, got \"{}\"", via.socks);
++            return std::nullopt;
++        }
++        via.username = (*table)["username"].value_or<std::string>("");
++        via.password = (*table)["password"].value_or<std::string>("");
++        if (via.username.empty() != via.password.empty() || via.username.size() > 255 || via.password.size() > 255) {
++            errlog(g_logger, "via: set both username and password (up to 255 bytes) or neither");
++            return std::nullopt;
++        }
++        if (const auto *x = (*table)["destinations"].as_array(); x != nullptr) {
++            if (x->size() > MAX_VIA_DESTINATIONS) {
++                errlog(g_logger, "via: at most {} destinations", MAX_VIA_DESTINATIONS);
++                return std::nullopt;
++            }
++            for (const auto &d : *x) {
++                std::optional destination = d.value<std::string>();
++                if (!destination.has_value() || destination->empty()
++                        || std::ranges::any_of(*destination,
++                                [](unsigned char c) {
++                                    return std::isspace(c);
++                                })
++                        || DomainFilter::validate_entry(*destination) == DFVS_MALFORMED) {
++                    errlog(g_logger, "via: invalid destination {}", d.value_or<std::string>("<not a string>"));
++                    return std::nullopt;
++                }
++                via.destinations.push_back(std::move(*destination));
++            }
++        } else if ((*table).contains("destinations")) {
++            errlog(g_logger, "via: destinations must be an array");
++            return std::nullopt;
++        }
++        if (const auto *x = (*table)["applications"].as_array(); x != nullptr) {
++            if (x->size() > MAX_VIA_APPLICATIONS) {
++                errlog(g_logger, "via: at most {} applications", MAX_VIA_APPLICATIONS);
++                return std::nullopt;
++            }
++            for (const auto &a : *x) {
++                std::optional application = a.value<std::string>();
++                if (!application.has_value()) {
++                    errlog(g_logger, "via: applications must be strings");
++                    return std::nullopt;
++                }
++                bool by_name = application->find_first_of("\\/") == std::string::npos;
++                bool valid = by_name ? valid_process_name(*application) : valid_application_path(*application);
++                bool duplicate = std::ranges::any_of(via.applications, [&](const ApplicationRule &old) {
++                    return old.by_name == by_name
++                            && (by_name ? application_names_equal(old.executable, *application)
++                                        : application_paths_equal(old.executable, *application));
++                });
++                if (!valid || duplicate) {
++                    errlog(g_logger, "via: invalid or duplicate application {}", *application);
++                    return std::nullopt;
++                }
++                via.applications.push_back({std::move(*application), by_name, VPN_CA_FORCE_BYPASS});
++            }
++#if !defined(_WIN32) && !defined(__APPLE__)
++            if (!via.applications.empty()) {
++                errlog(g_logger, "via: applications are supported only on Windows and macOS");
++                return std::nullopt;
++            }
++#endif
++        } else if ((*table).contains("applications")) {
++            errlog(g_logger, "via: applications must be an array");
++            return std::nullopt;
++        }
++        if (via.destinations.empty() && via.applications.empty()) {
++            errlog(g_logger, "via: a target needs destinations or applications");
++            return std::nullopt;
++        }
++        result.push_back(std::move(via));
++    }
++    return result;
++}
++
+ std::optional<TrustTunnelConfig> TrustTunnelConfig::build_config(const toml::table &config) {
+     TrustTunnelConfig result;
+     UniquePtr<VpnDefaultSettings, &vpn_free_default_settings> default_settings{vpn_get_default_settings()};
+@@ -582,5 +686,14 @@ std::optional<TrustTunnelConfig> TrustTunnelConfig::build_config(const toml::tab
+         return std::nullopt;
+     }
+ 
++    if (config.contains("via")) {
++        auto via = build_via(config["via"].as_array());
++        if (!via.has_value()) {
++            errlog(g_logger, "Failed to parse via part of the config");
++            return std::nullopt;
++        }
++        result.via = std::move(*via);
++    }
++
+     return result;
+ }
+diff --git a/trusttunnel/src/via_routes.cpp b/trusttunnel/src/via_routes.cpp
+new file mode 100644
+index 0000000..8e30d54
+--- /dev/null
++++ b/trusttunnel/src/via_routes.cpp
+@@ -0,0 +1,19 @@
++#include "vpn/trusttunnel/application_routes.h"
++
++namespace ag {
++
++std::optional<size_t> via_application_target(
++        const std::vector<std::vector<ApplicationRule>> &targets, const std::optional<std::string> &owner) {
++    if (!owner.has_value()) {
++        return std::nullopt;
++    }
++    for (size_t i = 0; i < targets.size(); ++i) {
++        // Every via rule carries VPN_CA_FORCE_BYPASS, any other result means no rule matched.
++        if (!targets[i].empty() && application_route(targets[i], owner) == VPN_CA_FORCE_BYPASS) {
++            return i;
++        }
++    }
++    return std::nullopt;
++}
++
++} // namespace ag
+diff --git a/trusttunnel/test/test_via.cpp b/trusttunnel/test/test_via.cpp
+new file mode 100644
+index 0000000..7362c0c
+--- /dev/null
++++ b/trusttunnel/test/test_via.cpp
+@@ -0,0 +1,126 @@
++#include <optional>
++#include <string>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++#include "vpn/trusttunnel/application_routes.h"
++#include "vpn/trusttunnel/config.h"
++
++using namespace ag;
++
++static std::optional<TrustTunnelConfig> build(std::string_view via) {
++    std::string config = R"(
++vpn_mode = "general"
++
++[endpoint]
++hostname = "a.example.com"
++addresses = ["1.2.3.4:443"]
++username = "alice"
++password = "s3cr3t"
++upstream_protocol = "http2"
++
++[listener.tun]
++included_routes = ["0.0.0.0/0"]
++)";
++    config.append(via);
++    toml::parse_result parsed = toml::parse(config);
++    EXPECT_TRUE(parsed) << "the test configuration must be valid TOML";
++    if (!parsed) {
++        return std::nullopt;
++    }
++    return TrustTunnelConfig::build_config(parsed.table());
++}
++
++TEST(Via, ParsesTargets) {
++    auto config = build(R"(
++[[via]]
++socks = "127.0.0.1:2101"
++username = "nl"
++password = "pw"
++destinations = ["*.serverb.example", "203.0.113.0/24", "chat.example"]
++
++[[via]]
++socks = "127.0.0.1:2102"
++destinations = ["10.20.0.0/16"]
++)");
++    ASSERT_TRUE(config.has_value());
++    const auto &via = config.value().via;
++    ASSERT_EQ(via.size(), 2u);
++    EXPECT_EQ(via[0].socks, "127.0.0.1:2101");
++    EXPECT_EQ(via[0].username, "nl");
++    EXPECT_EQ(via[0].destinations, (std::vector<std::string>{"*.serverb.example", "203.0.113.0/24", "chat.example"}));
++    EXPECT_TRUE(via[1].username.empty());
++    EXPECT_TRUE(build("").value().via.empty());
++}
++
++TEST(Via, RejectsUnsafeOrBrokenTargets) {
++    for (const char *bad : {
++                 // a proxy off this machine would see the traffic in clear
++                 "[[via]]\nsocks = \"192.168.1.10:1080\"\ndestinations = [\"a.example\"]\n",
++                 "[[via]]\nsocks = \"localhost:1080\"\ndestinations = [\"a.example\"]\n",
++                 "[[via]]\nsocks = \"127.0.0.1:0\"\ndestinations = [\"a.example\"]\n",
++                 "[[via]]\nsocks = \"127.0.0.1:1080\"\n",
++                 "[[via]]\nsocks = \"127.0.0.1:1080\"\ndestinations = [\"bad domain\"]\n",
++                 "[[via]]\nsocks = \"127.0.0.1:1080\"\ndestinations = [\"a..example\"]\n",
++                 "[[via]]\nsocks = \"127.0.0.1:1080\"\ndestinations = \"a.example\"\n",
++                 "[[via]]\nsocks = \"127.0.0.1:1080\"\nusername = \"u\"\ndestinations = [\"a.example\"]\n",
++                 "[[via]]\nsocks = \"127.0.0.1:1080\"\ndestinations = [\"a.example\"]\nserver = \"b\"\n",
++                 "via = \"127.0.0.1:1080\"\n",
++         }) {
++        // `via = ...` must sit before the first table to be a root key.
++        std::string text = bad;
++        std::optional<TrustTunnelConfig> config;
++        if (text.starts_with("via =")) {
++            toml::parse_result parsed = toml::parse("vpn_mode = \"general\"\n" + text + R"(
++[endpoint]
++hostname = "a.example.com"
++addresses = ["1.2.3.4:443"]
++username = "alice"
++password = "s3cr3t"
++upstream_protocol = "http2"
++[listener.tun]
++included_routes = ["0.0.0.0/0"]
++)");
++            ASSERT_TRUE(parsed);
++            config = TrustTunnelConfig::build_config(parsed.table());
++        } else {
++            config = build(text);
++        }
++        EXPECT_FALSE(config.has_value()) << bad;
++    }
++}
++
++TEST(Via, Applications) {
++#ifdef _WIN32
++    constexpr std::string_view PATH = R"(C:\\Games\\Client\\game.exe)";
++#else
++    constexpr std::string_view PATH = "/Applications/Game.app";
++#endif
++    auto config = build(std::string(R"(
++[[via]]
++socks = "127.0.0.1:2101"
++applications = ["Telegram.exe", ")")
++            + std::string(PATH) + "\"]\n");
++#if defined(_WIN32) || defined(__APPLE__)
++    ASSERT_TRUE(config.has_value());
++    const auto &applications = config.value().via[0].applications;
++    ASSERT_EQ(applications.size(), 2u);
++    EXPECT_TRUE(applications[0].by_name);
++    EXPECT_FALSE(applications[1].by_name);
++#else
++    EXPECT_FALSE(config.has_value());
++#endif
++}
++
++TEST(Via, ApplicationTarget) {
++    std::vector<std::vector<ApplicationRule>> targets{
++            {},
++            {{"Telegram.exe", true, VPN_CA_FORCE_BYPASS}},
++            {{"telegram.exe", true, VPN_CA_FORCE_BYPASS}, {"game.exe", true, VPN_CA_FORCE_BYPASS}},
++    };
++    EXPECT_EQ(via_application_target(targets, std::nullopt), std::nullopt);
++    EXPECT_EQ(via_application_target(targets, std::string("C:\\Apps\\TELEGRAM.EXE")), std::optional<size_t>(1));
++    EXPECT_EQ(via_application_target(targets, std::string("/opt/game.exe")), std::optional<size_t>(2));
++    EXPECT_EQ(via_application_target(targets, std::string("C:\\Apps\\chrome.exe")), std::nullopt);
++}
