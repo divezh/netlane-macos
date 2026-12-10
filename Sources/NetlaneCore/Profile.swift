@@ -12,6 +12,9 @@ public struct Profile: Codable, Equatable, Sendable {
     public var dnsServers: [String] = []
     public var killSwitch = true
     public var routing = Routing()
+    /// Networks the panel keeps out of the tunnel («Сети мимо Netlane»). Optional, so a profile from an
+    /// older app still decodes in a newer helper.
+    public var bypassNetworks: [String]?
     /// Display name from the tt:// link (tag 12); the engine does not use it.
     public var name: String?
     public init() {}
@@ -24,6 +27,7 @@ public struct Profile: Codable, Equatable, Sendable {
         if transport != "http2" && transport != "http3" { throw FormatError("Поддерживаются только HTTP/2 и HTTP/3.") }
         try routing.validate()
         dnsServers = try DnsSettings.normalize(dnsServers)
+        if let networks = bypassNetworks { bypassNetworks = try Coexistence.normalizeBypass(networks) }
     }
 
     /// host, host:port, IPv4:port or [IPv6]:port — nothing else (no scheme, path, user or spaces).
@@ -164,11 +168,14 @@ public struct Profile: Codable, Equatable, Sendable {
 
     // MARK: Engine
 
-    public static let excludedRoutes = ["0.0.0.0/8", "10.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3"]
+    /// Ranges the tunnel never takes; 100.64.0.0/10 is Tailscale's and the providers' CGNAT range.
+    public static let excludedRoutes = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3"]
 
     /// The engine's TOML. `socksPort` 0 means the system tunnel (utun); a port starts a local SOCKS
     /// listener instead, which needs no administrator rights and is used by the tests.
-    public func engineConfig(socksPort: Int = 0) throws -> String {
+    /// `foreignExcluded`: networks of other VPNs that are up now (Coexistence.detect); they and the
+    /// panel's bypass networks stay out of the tunnel, and direct traffic follows the system routes.
+    public func engineConfig(socksPort: Int = 0, foreignExcluded: [String] = []) throws -> String {
         var copy = self
         try copy.validate()
         if socksPort != 0 && (socksPort < 1024 || socksPort > 65535) { throw FormatError("Неверный тестовый порт.") }
@@ -178,7 +185,7 @@ public struct Profile: Codable, Equatable, Sendable {
         // IPv6 is routed into the tunnel too (the engine's own default): the endpoint has no IPv6, so the
         // engine refuses it there and programs fall back to IPv4 instead of leaving past the VPN.
         let listener = socksPort == 0
-            ? "[listener.tun]\nchange_system_dns = true\nincluded_routes = [\"0.0.0.0/0\", \"2000::/3\"]\nexcluded_routes = [" + Profile.excludedRoutes.map(Text.tomlQuote).joined(separator: ", ") + "]\n"
+            ? "[listener.tun]\nchange_system_dns = true\nincluded_routes = [\"0.0.0.0/0\", \"2000::/3\"]\nexcluded_routes = [" + excluded(foreignExcluded: foreignExcluded).map(Text.tomlQuote).joined(separator: ", ") + "]\nbypass_routing = \"system\"\n"
             : "[listener.socks]\naddress = \"127.0.0.1:\(socksPort)\"\n"
         // Application rules need the tunnel: through a SOCKS listener the engine cannot see the owner.
         let routing = try copy.routing.engineConfig()
@@ -187,6 +194,12 @@ public struct Profile: Codable, Equatable, Sendable {
         let dnsEverywhere = copy.dnsServers.isEmpty ? "" : "dns_all_through_vpn = true\n"
         return "loglevel = \"info\"\nkillswitch_enabled = " + (socksPort == 0 && copy.killSwitch ? "true" : "false") + "\n" + dnsEverywhere + routing.keys
             + (socksPort == 0 ? routing.applicationRules : "") + endpoint + listener
+    }
+
+    func excluded(foreignExcluded: [String]) -> [String] {
+        var all: [String] = []
+        for network in Profile.excludedRoutes + foreignExcluded + (bypassNetworks ?? []) where !all.contains(network) { all.append(network) }
+        return all
     }
 
     /// The config as written to the log: the password is never shown.

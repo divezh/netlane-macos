@@ -432,3 +432,89 @@ final class HelperProtocolTests: XCTestCase {
         XCTAssertNil(HelperProtocol.decode(HelperProtocol.encode(.start(profile))))
     }
 }
+
+/// Working beside L2TP, WireGuard, Tailscale or a sing-box TUN.
+final class CoexistenceTests: XCTestCase {
+    // `netstat -rn -f inet` with Wi-Fi, an L2TP office (ppp0), WireGuard as 0/1 + 128/1 (utun4)
+    // and a scoped default of the same WireGuard.
+    let netstat = """
+    Routing tables
+
+    Internet:
+    Destination        Gateway            Flags               Netif Expire
+    default            192.168.1.1        UGScg                 en0
+    default            link#21            UCSIg               utun4
+    0/1                link#21            UCS                 utun4
+    10.20/15           ppp0               USc                  ppp0
+    127                127.0.0.1          UCS                   lo0
+    128.0/1            link#21            UCS                 utun4
+    192.168.1          link#6             UCS                   en0      !
+    198.51.100         ppp0               USc                  ppp0
+    198.51.100.77      ppp0               UHR                  ppp0
+    203.0.113.9        192.168.1.1        UGHS                  en0
+    203.0.113.20       10.8.0.1           UGHS                utun4
+    224.0.0/4          link#21            UmCSI               utun4
+    """
+
+    func testForeignTunnels() {
+        XCTAssertTrue(["utun4", "ppp0", "ipsec0", "tun1", "wg0"].allSatisfy(Coexistence.isForeignTunnel))
+        XCTAssertFalse(["en0", "lo0", "utun", "bridge100", "utunX", "awdl0"].contains(where: Coexistence.isForeignTunnel))
+    }
+
+    func testNetstatDestinations() {
+        XCTAssertEqual(Coexistence.netstatNetwork("default", host: false)?.description, "0.0.0.0/0")
+        XCTAssertEqual(Coexistence.netstatNetwork("10.20/15", host: false)?.description, "10.20.0.0/15")
+        XCTAssertEqual(Coexistence.netstatNetwork("192.168.1", host: false)?.description, "192.168.1.0/24")
+        XCTAssertEqual(Coexistence.netstatNetwork("127", host: false)?.description, "127.0.0.0/8")
+        XCTAssertEqual(Coexistence.netstatNetwork("203.0.113.9", host: true)?.description, "203.0.113.9/32")
+        for bad in ["fe80::%utun4", "link#21", "10..1", "300.1/8", "10.0.0.0/40", ""] { XCTAssertNil(Coexistence.netstatNetwork(bad, host: false), bad) }
+    }
+
+    func testRoutesOfOtherVpns() {
+        let routes = Coexistence.foreignRoutes(netstat: netstat, interfaces: ["utun4", "ppp0"])
+        XCTAssertEqual(routes, ["0.0.0.0/1", "10.20.0.0/15", "128.0.0.0/1", "198.51.100.0/24", "203.0.113.20/32"])
+        XCTAssertEqual(Coexistence.excludedRoutes(routes), ["198.51.100.0/24", "203.0.113.20/32"],
+                       "full-tunnel halves, private and reject routes stay with Netlane's rules")
+        XCTAssertEqual(Coexistence.excludedRoutes((0..<200).map { "203.0.\($0).0/24" }).count, Coexistence.maxExcluded)
+        let detected = Coexistence.detect(interfaceNames: ["en0", "lo0", "utun4", "ppp0"], netstat: { self.netstat })
+        XCTAssertEqual(detected.names, ["ppp0", "utun4"])
+        XCTAssertEqual(detected.excluded, ["198.51.100.0/24", "203.0.113.20/32"])
+        XCTAssertTrue(Coexistence.detect(interfaceNames: ["en0"], netstat: { XCTFail("no netstat without another VPN"); return nil }).names.isEmpty)
+    }
+
+    func testEngineConfigBesideOtherVpns() throws {
+        var p = try Profile.import(fixture)
+        p.bypassNetworks = ["203.0.113.5", "198.51.100.7/24"]
+        try p.validate()
+        XCTAssertEqual(p.bypassNetworks, ["203.0.113.5/32", "198.51.100.0/24"])
+        let config = try p.engineConfig(foreignExcluded: ["198.51.100.0/24", "192.0.2.0/24"])
+        XCTAssertTrue(config.contains("excluded_routes = [\"0.0.0.0/8\", \"10.0.0.0/8\", \"100.64.0.0/10\", \"169.254.0.0/16\", \"172.16.0.0/12\", \"192.168.0.0/16\", \"224.0.0.0/3\", \"198.51.100.0/24\", \"192.0.2.0/24\", \"203.0.113.5/32\"]\nbypass_routing = \"system\"\n"), config)
+        XCTAssertFalse(try p.engineConfig(socksPort: 18080).contains("bypass_routing"))
+        p.bypassNetworks = ["0.0.0.0/0"]
+        XCTAssertThrowsError(try p.validate())
+        // A profile from an older app has no bypassNetworks key at all.
+        var old = try Profile.import(fixture); old.bypassNetworks = nil
+        let json = String(decoding: try JSONEncoder().encode(old), as: UTF8.self)
+        XCTAssertFalse(json.contains("bypassNetworks"))
+        XCTAssertNoThrow(try JSONDecoder().decode(Profile.self, from: Data(json.utf8)))
+    }
+
+    func testBypassNetworksFromThePanel() throws {
+        let plain = feed([["main", "Main", "NL", link(host: "ams.example.com", password: "password-12345")]])
+        func settings(_ list: String) -> String { with(plain, "client_settings", #"{"version":1,"revision":2,"rule_sets":[],"bypass_networks":"# + list + "}") }
+        let parsed = try SubscriptionFeed.parse(settings(#"["198.51.100.7/24","203.0.113.5"]"#))
+        XCTAssertEqual(parsed.bypass, ["198.51.100.0/24", "203.0.113.5/32"])
+        XCTAssertEqual(try SubscriptionFeed.parse(settings("null")).bypass, [])
+        XCTAssertEqual(try SubscriptionFeed.parse(plain).bypass, [])
+        for bad in [#"["0.0.0.0/0"]"#, #"["example.com"]"#, "[5]", #""198.51.100.0/24""#] {
+            XCTAssertThrowsError(try SubscriptionFeed.parse(settings(bad)), bad)
+        }
+        var state = ClientState()
+        let sub = try state.addSubscription("https://ams.example.com/abcdefghijklmnopqrstuvwxyz/sub/bypass")
+        XCTAssertTrue(try state.applyFeed(sub.id, parsed, connectedServerId: nil).settingsChanged)
+        XCTAssertFalse(try state.applyFeed(sub.id, parsed, connectedServerId: nil).settingsChanged)
+        try state.selectServer(state.servers[0].id)
+        XCTAssertEqual(try state.sessionProfile().bypassNetworks, ["198.51.100.0/24", "203.0.113.5/32"])
+        XCTAssertTrue(try state.sessionProfile().engineConfig().contains("\"224.0.0.0/3\", \"198.51.100.0/24\", \"203.0.113.5/32\"]"))
+    }
+}

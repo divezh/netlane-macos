@@ -202,6 +202,7 @@ public struct ClientState: Codable, Equatable, Sendable {
         profile.dnsServers = try DnsSettings.normalize(effectiveDns(for: server).servers)
         profile.killSwitch = killSwitch
         profile.antiDpi = antiDpi
+        profile.bypassNetworks = subscription(of: server)?.managedBypass ?? []
         try profile.validate()
         return profile
     }

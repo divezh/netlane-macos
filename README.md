@@ -35,6 +35,8 @@ sudo launchctl print system/io.github.divezh.netlane.helper | head   # помо�
 curl -fsSL https://raw.githubusercontent.com/divezh/netlane-macos/main/uninstall.sh | sh
 ```
 
+**Рядом с другим VPN** (L2TP в офис, WireGuard, Tailscale, Throne): при подключении помощник находит их интерфейсы и оставляет им их сети, а прямой трафик идёт по системным маршрутам, то есть в тот VPN, если маршрут его. WireGuard с `AllowedIPs = 0.0.0.0/0` перехватывает всё сам — пропишите `0.0.0.0/1, 128.0.0.0/1`.
+
 Правило программы — имя процесса из «Мониторинга системы», например `Google Chrome`. Вспомогательные процессы (`Google Chrome Helper (GPU)` и т. п.) входят в правило сами. В панели правило пишется с `.exe` (`Google Chrome.exe`); на Windows у Chrome другое имя файла — `chrome.exe`, добавьте и его.
 
 ## Сборка
