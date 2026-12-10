@@ -587,22 +587,28 @@ index 164b96b..5c2f01d 100644
          return -1;
 diff --git a/core/src/via_routes.cpp b/core/src/via_routes.cpp
 new file mode 100644
-index 0000000..39da6f3
+index 0000000..be2f132
 --- /dev/null
 +++ b/core/src/via_routes.cpp
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,57 @@
 +#include "vpn/internal/via_routes.h"
 +
 +#include <iterator>
 +
 +namespace ag {
 +
++// Raw address bytes and ports: no text formatting, which on Windows needs Winsock initialised.
 +std::string ViaFlows::key(const SocketAddress &src, const SocketAddress &dst, int protocol) {
-+    std::string result = src.str();
-+    result.push_back('>');
-+    result.append(dst.str());
-+    result.push_back('/');
-+    result.append(std::to_string(protocol));
++    std::string result;
++    for (const SocketAddress &address : {src, dst}) {
++        Uint8View bytes = address.addr();
++        uint16_t port = address.port();
++        result.push_back(char(bytes.size()));
++        result.append(reinterpret_cast<const char *>(bytes.data()), bytes.size());
++        result.push_back(char(port >> 8));
++        result.push_back(char(port & 0xff));
++    }
++    result.push_back(char(protocol));
 +    return result;
 +}
 +
@@ -1208,10 +1214,10 @@ index 0000000..267a2b0
 +#endif // _WIN32
 diff --git a/core/test/test_via_routes.cpp b/core/test/test_via_routes.cpp
 new file mode 100644
-index 0000000..4f44026
+index 0000000..a69793f
 --- /dev/null
 +++ b/core/test/test_via_routes.cpp
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,52 @@
 +#include <gtest/gtest.h>
 +
 +#include "vpn/internal/via_routes.h"
@@ -1233,6 +1239,20 @@ index 0000000..4f44026
 +    EXPECT_EQ(flows.find(src, dst, 6, now), std::optional<size_t>(0));
 +    flows.clear();
 +    EXPECT_EQ(flows.find(src, dst, 6, now), std::nullopt);
++}
++
++TEST(ViaFlows, KeysTellAddressesAndPortsApart) {
++    ViaFlows flows;
++    auto now = ViaFlows::Clock::now();
++    flows.add(SocketAddress("10.0.0.1:1000"), SocketAddress("10.0.0.2:443"), 6, 1, now);
++    flows.add(SocketAddress("10.0.0.1:1001"), SocketAddress("10.0.0.2:443"), 6, 2, now);
++    flows.add(SocketAddress("[2001:db8::1]:1000"), SocketAddress("[2001:db8::2]:443"), 6, 3, now);
++    EXPECT_EQ(flows.size(), 3u);
++    EXPECT_EQ(flows.find(SocketAddress("10.0.0.1:1000"), SocketAddress("10.0.0.2:443"), 6, now),
++            std::optional<size_t>(1));
++    EXPECT_EQ(flows.find(SocketAddress("10.0.0.1:1001"), SocketAddress("10.0.0.2:443"), 6, now),
++            std::optional<size_t>(2));
++    EXPECT_EQ(flows.find(SocketAddress("10.0.0.2:443"), SocketAddress("10.0.0.1:1000"), 6, now), std::nullopt);
 +}
 +
 +TEST(ViaFlows, Bounded) {
