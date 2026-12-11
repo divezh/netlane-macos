@@ -115,7 +115,11 @@ struct Sidebar: View {
                     }
                     VStack(alignment: .leading, spacing: 3) {
                         Text(account.title).font(.system(size: 13, weight: .semibold)).foregroundColor(Theme.ink).lineLimit(1)
-                        Text(refreshing ? "обновляется…" : account.detail).font(.system(size: 11)).foregroundColor(refreshing ? Theme.faint : Theme.level(account.level)).lineLimit(1)
+                        Text(refreshing ? "обновляется…" : account.detail).font(.system(size: 11)).foregroundColor(refreshing || account.access != nil ? Theme.faint : Theme.level(account.level)).lineLimit(1)
+                        if let access = account.access, !refreshing {
+                            Text(access).font(.system(size: 11)).foregroundColor(Theme.level(account.level))
+                                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

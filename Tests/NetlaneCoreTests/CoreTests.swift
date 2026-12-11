@@ -200,7 +200,17 @@ final class StateTests: XCTestCase {
         XCTAssertEqual(s.effectiveTransport, "http3")
         s.chosenTransport = "http2"; XCTAssertEqual(s.effectiveTransport, "http2")
         s.chosenTransport = "auto"; XCTAssertEqual(s.effectiveTransport, "http3"); XCTAssertTrue(s.isAuto)
-        s.autoTransport = "http2"; XCTAssertEqual(s.toProfile().transport, "http2")
+        s.autoTransport = "http2"; s.autoFallbackAt = Date(); XCTAssertEqual(s.toProfile().transport, "http2")
+        // A fallback holds for six hours; an old one, or one without a time, tries HTTP/3 again.
+        let now = Date()
+        XCTAssertEqual(s.effectiveTransport(at: now.addingTimeInterval(5 * 3600)), "http2")
+        XCTAssertEqual(s.effectiveTransport(at: now.addingTimeInterval(7 * 3600)), "http3")
+        s.autoFallbackAt = nil; XCTAssertEqual(s.effectiveTransport, "http3")
+        s.autoTransport = "http3"; s.autoFallbackAt = now; XCTAssertEqual(s.effectiveTransport, "http3")
+        s.autoTransport = "http2"; s.autoFallbackAt = now
+        let decoded = try JSONDecoder().decode(Server.self, from: try JSONEncoder().encode(s))
+        XCTAssertEqual(decoded.effectiveTransport(at: now), "http2", "the fallback time survives a save")
+        s.chosenTransport = "http3"; XCTAssertEqual(s.effectiveTransport(at: now), "http3", "a fixed choice ignores the fallback")
         s.chosenTransport = "weird"; try s.validate(); XCTAssertNil(s.chosenTransport)
     }
 }
@@ -558,6 +568,9 @@ final class ServerRouteTests: XCTestCase {
         XCTAssertEqual(routes.via[0].title, "Node B")
         XCTAssertEqual(routes.via[0].server.address, "198.51.100.20:443")
         XCTAssertEqual(routes.via[0].applications, ["Telegram", "Google Chrome"])
+        let targets = state.viaTargets(state.selectedServer)
+        XCTAssertEqual(targets.map(\.server.name), routes.via.map(\.title), "route marks name the servers in the order of the session's tunnels")
+        XCTAssertEqual(targets.first?.route.macApplications, ["Telegram", "Google Chrome"])
         XCTAssertTrue(state.subscriptions[0].managedRoutes?.count == 2)
 
         XCTAssertThrowsError(try profile.engineConfig(), "the helper must prepare the proxies first")
@@ -641,6 +654,24 @@ final class RouteWatchTests: XCTestCase {
         XCTAssertEqual(events.all.last, "ROUTE_ERROR:2")
         watch.line(recovery); watch.stop(); Thread.sleep(forTimeInterval: 0.5)
         XCTAssertEqual(events.all.count, 3, "a stopped session reports nothing")
+    }
+}
+
+final class HomeLookTests: XCTestCase {
+    func testRouteMarksPingAndAccount() throws {
+        XCTAssertEqual(RouteMark(sites: 2, programs: 1, state: .up).text, "маршрут · 2 адреса, 1 программа")
+        XCTAssertEqual(RouteMark(sites: 141, programs: 0, state: .idle).text, "маршрут · 141 адрес")
+        XCTAssertEqual(RouteMark(sites: 0, programs: 5, state: .idle).text, "маршрут · 5 программ")
+        XCTAssertEqual(RouteMark(sites: 3, programs: 0, state: .down).text, "маршрут не работает")
+        XCTAssertEqual(PingLevel.of(checked: false, milliseconds: nil), .plain)
+        XCTAssertEqual(PingLevel.of(checked: true, milliseconds: 16), .plain)
+        XCTAssertEqual(PingLevel.of(checked: true, milliseconds: 84), .caution)
+        XCTAssertEqual(PingLevel.of(checked: true, milliseconds: 210), .warning)
+        XCTAssertEqual(PingLevel.of(checked: true, milliseconds: nil), .danger)
+        var open = Subscription(); open.accountStatus = "active"
+        XCTAssertEqual(Account.summary(open, now: Date()), "без срока и лимита")
+        XCTAssertNil(Account.summary(Subscription(), now: Date()), "an old panel says nothing")
+        XCTAssertEqual(SessionStats.age(30), "только что"); XCTAssertEqual(SessionStats.age(360), "6 мин"); XCTAssertEqual(SessionStats.age(7300), "2 ч")
     }
 }
 

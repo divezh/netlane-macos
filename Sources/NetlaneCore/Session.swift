@@ -21,6 +21,13 @@ public enum SessionStats {
         guard let traffic = traffic else { return duration(seconds) }
         return duration(seconds) + " · ↓ " + bytes(traffic.down) + " · ↑ " + bytes(traffic.up)
     }
+    /// «2 мин», for the age of a subscription in the navigation; «только что» under a minute.
+    public static func age(_ seconds: Double) -> String {
+        if seconds < 60 { return "только что" }
+        if seconds < 3600 { return "\(Int(seconds / 60)) мин" }
+        if seconds < 86400 { return "\(Int(seconds / 3600)) ч" }
+        return "\(Int(seconds / 86400)) дн"
+    }
     /// «2 мин назад», for «Пинг проверен …».
     public static func ago(_ seconds: Double) -> String {
         if seconds < 60 { return "только что" }

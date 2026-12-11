@@ -180,6 +180,35 @@ public final class RouteWatch: @unchecked Sendable {
     public func stop() { lock.lock(); waiting = 0; lock.unlock() }
 }
 
+/// The mark of a route server's row in the locations: what goes through it and whether its tunnel works.
+public struct RouteMark: Equatable, Sendable {
+    public enum State: Equatable, Sendable { case idle, up, down }
+    public var sites: Int
+    public var programs: Int
+    public var state: State
+    public init(sites: Int, programs: Int, state: State) { self.sites = sites; self.programs = programs; self.state = state }
+
+    /// «маршрут · 2 адреса, 1 программа», or «маршрут не работает».
+    public var text: String {
+        if state == .down { return "маршрут не работает" }
+        var parts: [String] = []
+        if sites > 0 { parts.append(Plural.addresses(sites)) }
+        if programs > 0 { parts.append(Plural.form(programs, "программа", "программы", "программ")) }
+        return parts.isEmpty ? "маршрут" : "маршрут · " + parts.joined(separator: ", ")
+    }
+}
+
+/// The colour step of a ping: under 80 ms plain, under 150 ms yellow, longer orange, no answer red.
+public enum PingLevel: Equatable, Sendable {
+    case plain, caution, warning, danger
+    /// `checked` false — not checked yet; `milliseconds` nil after a check — no answer.
+    public static func of(checked: Bool, milliseconds: Int?) -> PingLevel {
+        guard checked else { return .plain }
+        guard let ms = milliseconds else { return .danger }
+        return ms < 80 ? .plain : ms < 150 ? .caution : .warning
+    }
+}
+
 /// The line under the status while route servers are down: stays until the route is back, unlike a notice.
 public enum RouteNotice {
     public static func text(_ name: String) -> String {

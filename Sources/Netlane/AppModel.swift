@@ -204,7 +204,7 @@ final class AppModel: ObservableObject {
         case .noProfile: return "Добавьте сервер"
         case .idle: return "Не подключено"
         case .connecting: return "Подключение…"
-        case .connected: return "Защищено"
+        case .connected: return selective ? "Подключено" : "Защищено"
         case .reconnecting: return "Переподключение…"
         case .killSwitch: return "Интернет заблокирован"
         case .error: return accessDenied ? "Доступ закрыт" : "Не удалось подключиться"
@@ -226,15 +226,44 @@ final class AppModel: ObservableObject {
         default:
             if view == .idle, let last = lastAttempt[server.id] { return server.name + " · Последняя попытка: " + last }
             if view == .connected && attemptPath.contains("→") { return server.name + " · " + attemptPath + " подключён" }
-            var parts = [server.name, Server.transportTitle(server.effectiveTransport) + (server.isAuto ? " (авто)" : "")]
+            var parts = [server.name, Server.transportTitle(server.effectiveTransport)]
+            if server.isAuto { parts.append("авто") }
             if let ms = pings[server.id]?.milliseconds { parts.append("\(ms) мс") }
+            if view == .connected && selective { parts.append("выборочно") }
             return parts.joined(separator: " · ")
         }
     }
 
+    /// The session sends only the set's sites and programs through the VPN («Только через VPN»).
+    var selective: Bool { (isActive ? attemptRouting : state.selectedRuleSet.routing)?.mode == "selective" }
+    /// The tooltip of the status: what «Подключено» means in selective mode.
+    var statusHint: String {
+        guard view == .connected, selective else { return "" }
+        let routing = attemptRouting ?? state.selectedRuleSet.routing
+        var parts: [String] = []
+        if !routing.destinations.isEmpty { parts.append(Plural.addresses(routing.destinations.count)) }
+        if !routing.applications.isEmpty { parts.append(Plural.form(routing.applications.count, "программа", "программы", "программ")) }
+        return "Через VPN идут только сайты и программы набора" + (parts.isEmpty ? "" : " (" + parts.joined(separator: ", ") + ")") + ", остальное — напрямую."
+    }
+    /// «За сеанс ↓ 1,8 ГБ · ↑ 210,0 МБ» under the speed graph, when the tunnel counters could be read.
+    var sessionTotals: String? {
+        guard let traffic = traffic else { return nil }
+        return "За сеанс ↓ " + SessionStats.bytes(traffic.down) + " · ↑ " + SessionStats.bytes(traffic.up)
+    }
+    /// Route servers of the selected server's session, by server id: what goes through them and their state.
+    var routeMarks: [String: RouteMark] {
+        var marks: [String: RouteMark] = [:]
+        let live = view == .connected && attemptRoutes?.via.isEmpty == false
+        for (index, target) in state.viaTargets(selectedServer).enumerated() {
+            let health: RouteMark.State = !live ? .idle : routesDown.contains(index) ? .down : .up
+            marks[target.server.id] = RouteMark(sites: target.route.destinations.count, programs: target.route.macApplications.count, state: health)
+        }
+        return marks
+    }
+
     var sessionLine: String? {
         if let start = sessionStart, view == .connected || view == .reconnecting || view == .killSwitch {
-            return "В сети " + SessionStats.line(seconds: Int64(now.timeIntervalSince(start)), traffic: traffic)
+            return "В сети " + SessionStats.duration(Int64(now.timeIntervalSince(start)))
         }
         guard !isActive, state.lastSessionEnd != nil, state.lastSessionSeconds > 0 || state.lastSessionDown > 0 else { return nil }
         var line = "Последняя сессия: " + SessionStats.span(state.lastSessionSeconds)
@@ -306,7 +335,7 @@ final class AppModel: ObservableObject {
         guard let id = connectedServerId, !triedFallback else { return }
         triedFallback = true; fallbackServerId = id
         append("Netlane: HTTP/3 не подключился, пробуем HTTP/2")
-        change { try $0.updateServer(id) { $0.autoTransport = "http2" } }
+        change { try $0.updateServer(id) { $0.autoTransport = "http2"; $0.autoFallbackAt = Date() } }
         restartAfterStop = true
         wantStop = true
         session?.stop()
@@ -326,7 +355,7 @@ final class AppModel: ObservableObject {
                 if sessionStart == nil { sessionStart = Date() }
                 if let id = connectedServerId, let server = state.servers.first(where: { $0.id == id }), server.isAuto, server.autoTransport != server.effectiveTransport {
                     let used = server.effectiveTransport
-                    change { try $0.updateServer(id) { $0.autoTransport = used } }
+                    change { try $0.updateServer(id) { $0.autoTransport = used; if used == "http3" { $0.autoFallbackAt = nil } } }
                 }
                 triedFallback = false
                 refreshIp(after: 1.5)
@@ -473,8 +502,13 @@ final class AppModel: ObservableObject {
     var ipLine: (text: String, hint: String, canRetry: Bool) {
         if state.hidePublicIp { return ("не проверяется", "Проверка внешнего IP выключена в «Настройках».", false) }
         let set = state.selectedRuleSet
-        if view == .connected && set.routing.mode == "selective" {
-            return ("только для «" + set.name + "»", "Через VPN идут только адреса набора «" + set.name + "»: они видят IP сервера, остальные сайты — ваш обычный IP.", false)
+        if view == .connected && selective {
+            let hint = "Это ваш прямой адрес: через VPN идут только сайты и программы набора «" + set.name + "», они видят адрес сервера."
+            switch ip {
+            case .loading, .unknown: return ("проверяю…", "", false)
+            case .failed: return ("не удалось проверить", "Щёлкните, чтобы проверить ещё раз.", true)
+            case .known(let value): return (value.address + " · напрямую", hint, true)
+            }
         }
         switch ip {
         case .loading, .unknown: return ("проверяю…", "", false)
@@ -579,11 +613,15 @@ final class AppModel: ObservableObject {
     }
 
     /// The line under the name at the bottom of the navigation.
-    var accountLine: (title: String, detail: String, level: Account.Level) {
-        guard let server = selectedServer else { return ("Netlane", state.subscriptions.isEmpty ? "нет серверов" : "нет серверов в подписке", .normal) }
-        guard let subscription = state.subscription(of: server) else { return (server.username, "без подписки", .normal) }
-        let summary = Account.summary(subscription, now: now) ?? Plural.locations(state.servers.filter { $0.subscriptionId == subscription.id }.count)
-        return (server.username, subscription.lastError == nil ? summary : "подписка не обновилась", subscription.lastError == nil ? Account.level(subscription, now: now) : .warning)
+    /// The lines under the name at the bottom of the navigation: «2 локации · 6 мин» and the access.
+    var accountLine: (title: String, detail: String, access: String?, level: Account.Level) {
+        guard let server = selectedServer else { return ("Netlane", state.subscriptions.isEmpty ? "нет серверов" : "нет серверов в подписке", nil, .normal) }
+        guard let subscription = state.subscription(of: server) else { return (server.username, "без подписки", nil, .normal) }
+        if subscription.lastError != nil { return (server.username, "подписка не обновилась", nil, .warning) }
+        var detail = Plural.locations(state.servers.filter { $0.subscriptionId == subscription.id }.count)
+        // The age only from a minute on: «только что» does not fit beside the refresh arrow.
+        if let updated = subscription.updatedDate, now.timeIntervalSince(updated) >= 60 { detail += " · " + SessionStats.age(now.timeIntervalSince(updated)) }
+        return (server.username, detail, Account.summary(subscription, now: now), Account.level(subscription, now: now))
     }
 
     // MARK: Helper

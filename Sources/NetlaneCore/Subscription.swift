@@ -341,6 +341,7 @@ public enum Account {
             parts.append(end.timeIntervalSince(now) <= 86400 ? "до " + local(end, "HH:mm", zone: zone) : "до " + local(end, sameYear ? "dd.MM" : "dd.MM.yyyy", zone: zone))
         }
         if s.quotaBytes > 0 { parts.append(usage(s, "/")) }
+        if parts.isEmpty && s.accountStatus == "active" { return "без срока и лимита" }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
     /// Full, for «Серверы»: «Доступ до 17.11.2026 03:00 · Трафик за ноябрь: 12,4 из 50 ГБ (25%)».
