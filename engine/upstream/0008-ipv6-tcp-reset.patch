@@ -1,0 +1,47 @@
+diff --git a/core/src/tunnel.cpp b/core/src/tunnel.cpp
+index 5c2f01d..1456b2a 100644
+--- a/core/src/tunnel.cpp
++++ b/core/src/tunnel.cpp
+@@ -1343,7 +1343,13 @@ void Tunnel::complete_connect_request(uint64_t id, std::optional<VpnConnectActio
+     std::shared_ptr<ServerUpstream> upstream = select_upstream(this, action.value(), conn);
+     if (!is_destination_reachable(this, conn, upstream.get())) {
+         log_conn(this, conn, dbg, "Closing as destination is considered unreachable");
+-        close_client_side_connection(this, conn, AG_ENETUNREACH, true);
++        // Netlane (0008): a TCP connection to an IPv6 address gets a reset instead of ICMPv6 "no route".
++        // Netlane takes IPv6 into the tunnel only to block it; Windows treats the ICMP answer to a SYN as a
++        // soft error and retries for about 20 s, so a program without Happy Eyeballs (PowerShell,
++        // .NET Framework) hung there instead of going on to the IPv4 address. A reset ends it at once.
++        const auto *dst = std::get_if<SocketAddress>(&conn->addr.dst);
++        bool reset = conn->proto == IPPROTO_TCP && dst != nullptr && dst->is_ipv6();
++        close_client_side_connection(this, conn, reset ? utils::AG_ECONNREFUSED : AG_ENETUNREACH, true);
+         return;
+     }
+ 
+diff --git a/core/test/test_tunnel.cpp b/core/test/test_tunnel.cpp
+index 0abeb8f..2c83f07 100644
+--- a/core/test/test_tunnel.cpp
++++ b/core/test/test_tunnel.cpp
+@@ -259,6 +259,23 @@ TEST_F(TunnelTest, IPv6Unavailable) {
+     run_event_loop_once();
+     ASSERT_EQ(redirect_upstream->connections.size(), 0);
+     ASSERT_NE(client_listener->connections.count(client_id), 0);
++    // Netlane (0008): TCP to an unavailable IPv6 address is reset, so the program goes on to IPv4 at once.
++    ASSERT_EQ(client_listener->connections[client_id].result, CCR_REJECT);
++}
++
++TEST_F(TunnelTest, IPv6UnavailableUdp) {
++    connection_protocol = IPPROTO_UDP;
++    src = SocketAddress("[::1:1:1:1]:443");
++    vpn.endpoint_upstream->update_ip_availability(IpVersionSet{1 << IPV4});
++    size_t client_id = vpn.listener_conn_id_generator.get();
++
++    dst = SocketAddress("[::2:2:2:2]:443");
++    ASSERT_NO_FATAL_FAILURE(raise_client_connection(client_id));
++
++    std::optional<VpnConnectAction> action = tun.finalize_connect_action({client_id, VPN_CA_DEFAULT, "some", 1});
++    tun.complete_connect_request(client_id, action);
++    run_event_loop_once();
++    ASSERT_NE(client_listener->connections.count(client_id), 0);
+     ASSERT_EQ(client_listener->connections[client_id].result, CCR_UNREACH);
+ }
+ 

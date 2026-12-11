@@ -6,7 +6,9 @@
 #   0004 — bypass_routing and dns_allowed options, route selection (shared with the Windows client),
 #   0005 — the macOS part: direct traffic by the unscoped system routes (NET_RT_DUMP),
 #   0006 — [[via]] targets: destinations and applications through local SOCKS5 proxies of other
-#          engines, for the panel's routes through other servers (shared with the Windows client).
+#          engines, for the panel's routes through other servers (shared with the Windows client),
+#   0007 — the macOS part: direct traffic by the system routes also before the tunnel is up (beside L2TP),
+#   0008 — TCP to blocked IPv6 is reset, so programs go on to IPv4 at once (shared with the Windows client).
 # Output: engine/dist/trusttunnel_client (universal: arm64 + x86_64) and engine/dist/LICENSE.
 #
 # Needs: Xcode Command Line Tools, cmake, ninja, python3, rustup, LLVM 21 linters and markdownlint-cli.
