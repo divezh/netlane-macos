@@ -230,16 +230,18 @@ struct SpeedGraph: View {
     static func line(_ values: [Double], peak: Double, size: CGSize) -> Path {
         Path { path in
             let points = SpeedGraph.points(values, peak: peak, size: size)
-            guard points.count > 1 else { return }
-            path.addLines(points)
+            guard let first = points.first, points.count > 1 else { return }
+            path.move(to: first)
+            for point in points.dropFirst() { path.addLine(to: point) }
         }
     }
     static func area(_ values: [Double], peak: Double, size: CGSize) -> Path {
         Path { path in
             let points = SpeedGraph.points(values, peak: peak, size: size)
             guard let first = points.first, let last = points.last, points.count > 1 else { return }
+            // addLines would start a new subpath and close the fill along a chord; one contour along the base.
             path.move(to: CGPoint(x: first.x, y: size.height - 1))
-            path.addLines(points)
+            for point in points { path.addLine(to: point) }
             path.addLine(to: CGPoint(x: last.x, y: size.height - 1))
             path.closeSubpath()
         }

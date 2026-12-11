@@ -507,7 +507,7 @@ final class AppModel: ObservableObject {
             switch ip {
             case .loading, .unknown: return ("проверяю…", "", false)
             case .failed: return ("не удалось проверить", "Щёлкните, чтобы проверить ещё раз.", true)
-            case .known(let value): return (value.text + " · напрямую", hint, true)
+            case .known(let value): return (value.address + " · напрямую", hint, true)
             }
         }
         switch ip {
@@ -619,7 +619,8 @@ final class AppModel: ObservableObject {
         guard let subscription = state.subscription(of: server) else { return (server.username, "без подписки", nil, .normal) }
         if subscription.lastError != nil { return (server.username, "подписка не обновилась", nil, .warning) }
         var detail = Plural.locations(state.servers.filter { $0.subscriptionId == subscription.id }.count)
-        if let updated = subscription.updatedDate { detail += " · " + SessionStats.age(now.timeIntervalSince(updated)) }
+        // The age only from a minute on: «только что» does not fit beside the refresh arrow.
+        if let updated = subscription.updatedDate, now.timeIntervalSince(updated) >= 60 { detail += " · " + SessionStats.age(now.timeIntervalSince(updated)) }
         return (server.username, detail, Account.summary(subscription, now: now), Account.level(subscription, now: now))
     }
 
