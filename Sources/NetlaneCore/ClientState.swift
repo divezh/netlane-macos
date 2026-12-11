@@ -36,6 +36,10 @@ public struct Server: Codable, Equatable, Identifiable, Sendable {
     public var chosenTransport: String?
     /// In "auto": the transport that last connected (nil → HTTP/3 first).
     public var autoTransport: String?
+    /// When "auto" last fell back to HTTP/2. The fallback holds for `autoLifetime`, then HTTP/3 is tried
+    /// again: one bad network must not pin the server to HTTP/2 for good.
+    public var autoFallbackAt: Date?
+    public static let autoLifetime: TimeInterval = 6 * 3600
     /// Servers from a subscription: its id and the node id in its feed; nil when added by hand.
     public var subscriptionId: String?
     public var remoteId: String?
@@ -45,7 +49,17 @@ public struct Server: Codable, Equatable, Identifiable, Sendable {
 
     public var isAuto: Bool { chosenTransport == "auto" }
     /// What the engine is started with.
-    public var effectiveTransport: String { chosenTransport == "auto" ? (autoTransport ?? "http3") : (chosenTransport ?? transport) }
+    public var effectiveTransport: String { effectiveTransport(at: Date()) }
+    public func effectiveTransport(at now: Date) -> String {
+        guard chosenTransport == "auto" else { return chosenTransport ?? transport }
+        return Server.autoChoice(autoTransport, fallbackAt: autoFallbackAt, now: now)
+    }
+    /// «Авто»: HTTP/2 only while a fresh fallback holds; an old one, or one without a time, gives HTTP/3 again.
+    public static func autoChoice(_ remembered: String?, fallbackAt: Date?, now: Date) -> String {
+        guard remembered == "http2", let at = fallbackAt else { return "http3" }
+        let age = now.timeIntervalSince(at)
+        return age >= 0 && age < autoLifetime ? "http2" : "http3"
+    }
 
     public mutating func validate() throws {
         if !Text.matches(id, "^[0-9a-f]{32}$") { throw FormatError("Повреждённый идентификатор сервера.") }
@@ -215,18 +229,27 @@ public struct ClientState: Codable, Equatable, Sendable {
     public func sessionRoutes(_ server: Server) -> SessionRoutes {
         var result = SessionRoutes()
         guard let source = subscription(of: server), let routes = source.managedRoutes, let mine = server.remoteId else { return result }
-        for route in routes {
-            if route.server == mine {
-                result.vpnDestinations += route.destinations
-                result.vpnApplications += route.macApplications
-                continue
-            }
-            guard let target = servers.first(where: { $0.subscriptionId == source.id && $0.remoteId == route.server && !$0.orphaned }) else { continue }
+        for route in routes where route.server == mine {
+            result.vpnDestinations += route.destinations
+            result.vpnApplications += route.macApplications
+        }
+        for (target, route) in viaTargets(server) {
             var endpoint = target.toProfile()
             endpoint.antiDpi = antiDpi
             result.via.append(ViaRoute(name: target.name, server: endpoint, destinations: route.destinations, applications: route.macApplications))
         }
         return result
+    }
+
+    /// The other servers a session on this one routes through, in the order of the session's second
+    /// tunnels (so a route index from the helper names the same server here).
+    public func viaTargets(_ server: Server?) -> [(server: Server, route: ServerRoute)] {
+        guard let server = server, let source = subscription(of: server), let routes = source.managedRoutes, let mine = server.remoteId else { return [] }
+        return routes.compactMap { route in
+            guard route.server != mine,
+                  let target = servers.first(where: { $0.subscriptionId == source.id && $0.remoteId == route.server && !$0.orphaned }) else { return nil }
+            return (target, route)
+        }
     }
 
     // MARK: Servers

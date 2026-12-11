@@ -33,8 +33,6 @@ struct HomeView: View {
                 if model.settingsPending {
                     Text("Новые правила или DNS")
                     Button("Переподключиться и применить") { model.applyNetworkSettings() }
-                } else {
-                    Text("Профиль хранится только на этом Mac")
                 }
             }
             .font(.system(size: 11)).foregroundColor(Theme.faint)
@@ -45,6 +43,7 @@ struct HomeView: View {
 
 private struct StatusBlock: View {
     @EnvironmentObject var model: AppModel
+    @State private var hovering = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -56,6 +55,7 @@ private struct StatusBlock: View {
                 .frame(width: 20, height: 20)
                 Text(model.statusTitle).font(.system(size: 24, weight: .semibold)).foregroundColor(Theme.ink)
             }
+            .help(model.statusHint)
             Text(model.statusSubtitle)
                 .font(.system(size: 12)).foregroundColor(model.view == .error ? Theme.danger : Theme.muted)
                 .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
@@ -66,8 +66,7 @@ private struct StatusBlock: View {
                     .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 6)
             }
-            Button(action: { model.toggle() }) { Text(buttonTitle) }
-                .buttonStyle(PrimaryButtonStyle(fill: stopping ? Theme.stop : Theme.accent, ink: stopping ? .white : Theme.accentInk))
+            mainButton
                 .disabled(model.view == .disconnecting)
                 .keyboardShortcut(.defaultAction)
                 .frame(width: 240)
@@ -77,6 +76,18 @@ private struct StatusBlock: View {
                 .padding(.top, 14)
         }
         .frame(maxWidth: .infinity)
+    }
+
+    /// Connect is the accent button; every way of stopping is the calm outlined one.
+    @ViewBuilder private var mainButton: some View {
+        if stopping {
+            Button(action: { model.toggle() }) { Text(buttonTitle) }
+                .buttonStyle(StopButtonStyle(hovering: hovering))
+                .onHover { hovering = $0 }
+        } else {
+            Button(action: { model.toggle() }) { Text(buttonTitle) }
+                .buttonStyle(PrimaryButtonStyle())
+        }
     }
 
     private var stopping: Bool {
@@ -110,7 +121,7 @@ private struct LocationTable: View {
                         .animation(model.pinging ? .linear(duration: 1).repeatForever(autoreverses: false) : .default, value: model.pinging)
                 }
                 .buttonStyle(.plain).frame(width: 22).disabled(model.pinging || model.state.servers.isEmpty)
-                .help(model.pinging ? "Проверяю пинг…" : "Проверить пинг всех серверов")
+                .help(pingHint)
             }
             .font(.system(size: 11)).foregroundColor(Theme.faint)
             .padding(.horizontal, 12).frame(height: 26)
@@ -129,11 +140,6 @@ private struct LocationTable: View {
                     }
                     .buttonStyle(.plain)
                     .padding(.top, 2)
-                    HStack {
-                        Text(pingNote).font(.system(size: 11)).foregroundColor(Theme.faint)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 12).padding(.top, 6)
                 }
                 .padding(.top, 4)
             }
@@ -142,13 +148,14 @@ private struct LocationTable: View {
         }
     }
 
-    /// Rows (34 + 2 spacing), the dashed «Добавить» button and the ping note under it.
-    private var contentHeight: CGFloat { 4 + CGFloat(model.state.servers.count) * 36 + 32 + 26 }
+    /// Rows (34 + 2 spacing) and the dashed «Добавить» button.
+    private var contentHeight: CGFloat { 4 + CGFloat(model.state.servers.count) * 36 + 32 }
 
-    private var pingNote: String {
+    /// When the ping was checked lives in the tooltip of the refresh arrow, not as a line under the table.
+    private var pingHint: String {
         if model.pinging { return "Проверяю пинг…" }
-        guard let at = model.pingCheckedAt else { return " " }
-        return "Пинг проверен " + SessionStats.ago(model.now.timeIntervalSince(at))
+        guard let at = model.pingCheckedAt else { return "Проверить пинг всех серверов" }
+        return "Пинг проверен " + SessionStats.ago(model.now.timeIntervalSince(at)) + ". Щёлкните, чтобы проверить ещё раз."
     }
 
     private func row(_ server: Server) -> some View {
@@ -156,14 +163,25 @@ private struct LocationTable: View {
         let ping = model.pings[server.id]
         let answered = ping?.milliseconds != nil
         let pingText: String = ping == nil ? "—" : answered ? "\(ping?.milliseconds ?? 0) мс" : "нет ответа"
+        let level = PingLevel.of(checked: ping != nil, milliseconds: ping?.milliseconds)
+        let mark = model.routeMarks[server.id]
         return Button(action: { model.select(server: server.id) }) {
             HStack(spacing: 0) {
                 Text(ServerName.flag(server.country) ?? "🌐").font(.system(size: 16)).frame(width: 30, alignment: .leading)
-                Text(server.name).font(.system(size: 13, weight: selected ? .semibold : .regular)).foregroundColor(server.orphaned ? Theme.faint : Theme.ink).lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(server.name).font(.system(size: 13, weight: selected ? .semibold : .regular)).foregroundColor(server.orphaned ? Theme.faint : Theme.ink).lineLimit(1)
+                    if let mark = mark {
+                        // A route server of this session: what goes through it, and whether its tunnel works.
+                        HStack(spacing: 4) {
+                            Circle().fill(Theme.route(mark.state)).frame(width: 5, height: 5)
+                            Text(mark.text).font(.system(size: 10)).foregroundColor(mark.state == .down ? Theme.danger : Theme.faint).lineLimit(1)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Text(Server.transportTitle(server.isAuto ? "auto" : server.effectiveTransport)).font(.system(size: 12)).foregroundColor(Theme.muted).frame(width: 84, alignment: .leading)
                 Text(pingText)
-                    .font(.system(size: 12)).foregroundColor(ping != nil && !answered ? Theme.faint : Theme.ink).monospacedDigit()
+                    .font(.system(size: 12)).foregroundColor(Theme.ping(level)).monospacedDigit()
                     .frame(width: 68, alignment: .trailing)
             }
             .padding(.horizontal, 12).frame(height: 34)
@@ -211,26 +229,15 @@ private struct ConnectionBlock: View {
                     SegmentedChoice(options: [Choice("auto", "Авто"), Choice("http2", "HTTP/2"), Choice("http3", "HTTP/3")],
                                     selected: server.isAuto ? "auto" : server.effectiveTransport) { model.setTransport($0, for: server.id) }
                         .frame(width: 192)
-                        .help("Авто: сначала HTTP/3, а если сеть его не пропускает — HTTP/2; удачный запоминается. HTTP/3 (QUIC, UDP) ровнее для звонков и видео, HTTP/2 (TCP) — если сеть режет UDP. Во время работы VPN переключение переподключает его.")
+                        .help("Авто: сначала HTTP/3, а если сеть его не пропускает — HTTP/2; запасной HTTP/2 держится 6 часов, потом снова пробуется HTTP/3. HTTP/3 (QUIC, UDP) ровнее для звонков и видео, HTTP/2 (TCP) — если сеть режет UDP. Во время работы VPN переключение переподключает его.")
                 }
             }
-            row("DNS") {
-                let dns = model.state.effectiveDns(for: model.selectedServer)
-                Button(dns.managed ? "от администратора" : dns.servers.isEmpty ? "стандартный" : "личный") { model.page = .settings }
-                    .buttonStyle(LinkButtonStyle()).help(dns.servers.isEmpty ? "Настроить DNS" : dns.servers.joined(separator: ", "))
-            }
-            row("Kill Switch") {
-                Toggle("", isOn: Binding(get: { model.state.killSwitch }, set: { model.setKillSwitch($0) }))
-                    .toggleStyle(.switch).labelsHidden().tint(Theme.accent)
-                    .help("Блокировать интернет, если VPN оборвался. Применяется при следующем подключении.")
-            }
+            // Kill Switch and DNS are set once and live in «Настройки».
+            Rectangle().fill(Theme.line).frame(height: 1)
             // Laid out in every state (only hidden when idle), so the page keeps its place on connect.
-            VStack(spacing: 10) {
-                SpeedLane(title: "Приём", arrow: "↓", color: Theme.accent, values: model.downHistory, current: model.downRate)
-                SpeedLane(title: "Отдача", arrow: "↑", color: Theme.upload, values: model.upHistory, current: model.upRate)
-            }
-            .padding(.top, 12)
-            .shown(model.view == .connected || model.view == .reconnecting)
+            SpeedGraph(down: model.downHistory, up: model.upHistory, downRate: model.downRate, upRate: model.upRate, totals: model.sessionTotals)
+                .padding(.top, 12)
+                .shown(model.view == .connected || model.view == .reconnecting)
         }
     }
 

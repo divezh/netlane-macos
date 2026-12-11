@@ -21,6 +21,7 @@ enum Theme {
     static let warning = rgb(0xFFBF87)
     static let upload = rgb(0xFFBF87)
     static let danger = rgb(0xF2837A)
+    static let caution = rgb(0xE9D46B)
     static let stop = rgb(0xC43B49)
     static let selection = accent.opacity(0.12)
 
@@ -31,6 +32,21 @@ enum Theme {
         case .reconnecting: return warning
         case .killSwitch, .error, .disconnecting: return danger
         case .noProfile, .idle: return faint
+        }
+    }
+    static func ping(_ level: PingLevel) -> Color {
+        switch level {
+        case .plain: return ink
+        case .caution: return caution
+        case .warning: return warning
+        case .danger: return danger
+        }
+    }
+    static func route(_ state: RouteMark.State) -> Color {
+        switch state {
+        case .idle: return faint
+        case .up: return protected
+        case .down: return danger
         }
     }
     static func level(_ level: Account.Level) -> Color {
@@ -53,6 +69,22 @@ struct PrimaryButtonStyle: ButtonStyle {
             .foregroundColor(ink)
             .frame(maxWidth: .infinity, minHeight: 42)
             .background(RoundedRectangle(cornerRadius: 10).fill(fill.opacity(!enabled ? 0.35 : configuration.isPressed ? 0.8 : 1)))
+            .contentShape(Rectangle())
+    }
+}
+
+/// «Отключиться»: a calm outlined button that turns red only under the pointer.
+struct StopButtonStyle: ButtonStyle {
+    var hovering = false
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        let hot = hovering && enabled
+        return configuration.label
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundColor((hot ? Theme.danger : Theme.ink).opacity(enabled ? 1 : 0.4))
+            .frame(maxWidth: .infinity, minHeight: 42)
+            .background(RoundedRectangle(cornerRadius: 10).fill(hot ? Theme.danger.opacity(configuration.isPressed ? 0.22 : 0.12) : Theme.card))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(hot ? Theme.danger : Theme.lineStrong))
             .contentShape(Rectangle())
     }
 }
@@ -153,36 +185,63 @@ struct SegmentedChoice: View {
     }
 }
 
-/// One lane of the speed graph: the last minute, scaled to its own peak.
-struct SpeedLane: View {
-    let title: String
-    let arrow: String
-    let color: Color
-    let values: [Double]
-    let current: Double
+/// «Скорость»: receive and send of the last minute on one plot with a shared scale, the current rates
+/// in the header and the session totals under it.
+struct SpeedGraph: View {
+    let down: [Double]
+    let up: [Double]
+    let downRate: Double
+    let upRate: Double
+    let totals: String?
+    var plotHeight: CGFloat = 128
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(title).font(.system(size: 11)).foregroundColor(Theme.faint)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text("Скорость").font(.system(size: 11)).foregroundColor(Theme.faint)
                 Spacer()
-                Text(arrow + " " + SessionStats.rate(current)).font(.system(size: 11)).foregroundColor(color).monospacedDigit()
+                Text("↓ " + SessionStats.rate(downRate)).font(.system(size: 11)).foregroundColor(Theme.accent).monospacedDigit()
+                Text("↑ " + SessionStats.rate(upRate)).font(.system(size: 11)).foregroundColor(Theme.upload).monospacedDigit()
             }
             GeometryReader { geometry in
-                let peak = max(values.max() ?? 0, 1024)
-                Path { path in
-                    guard values.count > 1 else { return }
-                    let step = geometry.size.width / 59
-                    let offset = Double(60 - values.count) * step
-                    for (i, value) in values.enumerated() {
-                        let point = CGPoint(x: offset + Double(i) * step, y: geometry.size.height - 1 - (value / peak) * (geometry.size.height - 3))
-                        if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
-                    }
+                let peak = max(down.max() ?? 0, up.max() ?? 0, 1024)
+                let size = geometry.size
+                ZStack(alignment: .topLeading) {
+                    SpeedGraph.area(down, peak: peak, size: size).fill(Theme.accent.opacity(0.14))
+                    SpeedGraph.line(down, peak: peak, size: size).stroke(Theme.accent, style: StrokeStyle(lineWidth: 1.3, lineJoin: .round))
+                    SpeedGraph.line(up, peak: peak, size: size).stroke(Theme.upload, style: StrokeStyle(lineWidth: 1.3, lineJoin: .round))
+                    Rectangle().fill(Theme.line).frame(height: 1).offset(y: size.height - 1)
                 }
-                .stroke(color, style: StrokeStyle(lineWidth: 1.2, lineJoin: .round))
-                Rectangle().fill(Theme.line).frame(height: 1).offset(y: geometry.size.height - 1)
             }
-            .frame(height: 26)
-            .help("Пик за минуту: " + SessionStats.rate(values.max() ?? 0))
+            .frame(height: plotHeight)
+            .help("Пик за минуту: ↓ " + SessionStats.rate(down.max() ?? 0) + " · ↑ " + SessionStats.rate(up.max() ?? 0))
+            Text(totals ?? " ").font(.system(size: 11)).foregroundColor(Theme.faint).monospacedDigit()
+        }
+    }
+
+    /// The last minute, right-aligned: a fresh session fills the plot from the right.
+    private static func points(_ values: [Double], peak: Double, size: CGSize) -> [CGPoint] {
+        let step = size.width / 59
+        let offset = CGFloat(60 - values.count) * step
+        return values.enumerated().map { item in
+            CGPoint(x: offset + CGFloat(item.offset) * step, y: size.height - 1 - CGFloat(item.element / peak) * (size.height - 3))
+        }
+    }
+    static func line(_ values: [Double], peak: Double, size: CGSize) -> Path {
+        Path { path in
+            let points = SpeedGraph.points(values, peak: peak, size: size)
+            guard points.count > 1 else { return }
+            path.addLines(points)
+        }
+    }
+    static func area(_ values: [Double], peak: Double, size: CGSize) -> Path {
+        Path { path in
+            let points = SpeedGraph.points(values, peak: peak, size: size)
+            guard let first = points.first, let last = points.last, points.count > 1 else { return }
+            path.move(to: CGPoint(x: first.x, y: size.height - 1))
+            path.addLines(points)
+            path.addLine(to: CGPoint(x: last.x, y: size.height - 1))
+            path.closeSubpath()
         }
     }
 }
