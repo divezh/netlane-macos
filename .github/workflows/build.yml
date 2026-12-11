@@ -19,6 +19,11 @@ on:
         description: Release tag vX.Y.Z to draft from this commit (the tag is created when the draft is published)
         required: false
         default: ''
+      runner:
+        description: Where to build. github — a hosted runner (the Mac is off, or the engine must be rebuilt)
+        type: choice
+        options: [self-hosted, github]
+        default: self-hosted
 
 permissions:
   contents: read
@@ -30,8 +35,12 @@ jobs:
   # One job, so a run waits for a macOS runner once. The engine with application routing (TrustTunnel
   # Client built from source with engine/upstream/*.patch) is cached by the patches and the build script:
   # on a hit it is only restored, and it is rebuilt here only when they change.
+  #
+  # Pushes to main and manual runs build on the owner's Mac (self-hosted, label netlane-mac): no queue for a
+  # hosted macOS runner. Pull requests always run on GitHub's runners: code from a pull request must never
+  # reach the owner's machine (the repository also requires approval for outside contributors' runs).
   build:
-    runs-on: macos-15
+    runs-on: ${{ (github.event_name == 'pull_request' || inputs.runner == 'github') && 'macos-15' || fromJSON('["self-hosted", "macOS", "netlane-mac"]') }}
     timeout-minutes: 180
     permissions:
       contents: write      # the draft release
