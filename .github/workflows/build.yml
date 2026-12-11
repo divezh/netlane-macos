@@ -27,20 +27,32 @@ env:
   RELEASE_TAG: ${{ inputs.tag || '' }}
 
 jobs:
-  # The engine with application routing: TrustTunnel Client built from source with engine/upstream/*.patch.
-  # Cached by the patches and the build script, so it is rebuilt only when they change.
-  engine:
+  # One job, so a run waits for a macOS runner once. The engine with application routing (TrustTunnel
+  # Client built from source with engine/upstream/*.patch) is cached by the patches and the build script:
+  # on a hit it is only restored, and it is rebuilt here only when they change.
+  build:
     runs-on: macos-15
     timeout-minutes: 180
+    permissions:
+      contents: write      # the draft release
+      id-token: write      # artifact attestations
+      attestations: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Tag matches the client version
+        if: env.RELEASE_TAG != ''
+        run: |
+          # A tag that differs from AppInfo.version would offer the same update again after every install.
+          version=$(sed -n 's/.*public static let version = "\(.*\)"/\1/p' Sources/NetlaneCore/Support.swift | head -1)
+          if [ "v$version" != "$RELEASE_TAG" ]; then echo "Tag $RELEASE_TAG does not match AppInfo.version $version" >&2; exit 1; fi
+
       - name: Cached engine
         id: cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: engine/dist
           key: engine-${{ hashFiles('engine/build-engine.sh', 'engine/upstream/*.patch', 'Sources/NetlaneCore/Session.swift') }}
@@ -70,45 +82,21 @@ jobs:
           command -v rustup >/dev/null || { curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"; }
           engine/build-engine.sh
 
+      # Saved right after the build, not at the end of the job: a client test that fails later must not
+      # throw away hours of engine build.
+      - name: Save the engine
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: engine/dist
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
       - name: Save built Conan dependencies
         if: always() && steps.conan.outputs.cache-primary-key != '' && steps.conan.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.conan2
           key: ${{ steps.conan.outputs.cache-primary-key }}
-
-      - name: Upload engine
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: engine
-          path: engine/dist
-          if-no-files-found: error
-
-  build:
-    needs: engine
-    runs-on: macos-15
-    permissions:
-      contents: write      # the draft release
-      id-token: write      # artifact attestations
-      attestations: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Tag matches the client version
-        if: env.RELEASE_TAG != ''
-        run: |
-          # A tag that differs from AppInfo.version would offer the same update again after every install.
-          version=$(sed -n 's/.*public static let version = "\(.*\)"/\1/p' Sources/NetlaneCore/Support.swift | head -1)
-          if [ "v$version" != "$RELEASE_TAG" ]; then echo "Tag $RELEASE_TAG does not match AppInfo.version $version" >&2; exit 1; fi
-
-      - name: Download engine
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: engine
-          path: engine/dist
 
       - name: Test and build
         env:
