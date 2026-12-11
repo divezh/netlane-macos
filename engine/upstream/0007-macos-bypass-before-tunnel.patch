@@ -1,0 +1,17 @@
+diff --git a/net/src/os_tunnel_mac.cpp b/net/src/os_tunnel_mac.cpp
+index 15a2076..5ba157e 100644
+--- a/net/src/os_tunnel_mac.cpp
++++ b/net/src/os_tunnel_mac.cpp
+@@ -103,7 +103,11 @@ void ag::vpn_mac_set_bypass_system_routing(bool enabled) {
+ 
+ std::optional<uint32_t> ag::vpn_mac_bypass_route_interface(const sockaddr *peer) {
+     std::scoped_lock lock(g_mac_bypass.mutex);
+-    if (!g_mac_bypass.enabled || g_mac_bypass.tunnel_if == 0 || peer == nullptr) {
++    // Netlane (0007): also before the tunnel is up. The engine checks at connect time, before the utun
++    // exists, whether direct traffic can reach the internet; bound to the physical interface that check
++    // fails whenever another VPN (L2TP, ppp) owns the default route, and every connection is then rejected
++    // as unreachable. With no tunnel yet there is nothing of ours to leave out of the table.
++    if (!g_mac_bypass.enabled || peer == nullptr) {
+         return std::nullopt;
+     }
+     auto now = std::chrono::steady_clock::now();
