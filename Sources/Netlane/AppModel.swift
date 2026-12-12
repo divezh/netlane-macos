@@ -49,6 +49,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var upRate = 0.0
     @Published private(set) var downHistory: [Double] = []
     @Published private(set) var upHistory: [Double] = []
+    /// The tunnel counters answered on the last tick. A missed reading keeps the plot and shows «—» for the rates.
+    @Published private(set) var countersLive = false
     @Published private(set) var pings: [String: PingValue] = [:]
     @Published private(set) var pinging = false
     @Published private(set) var pingCheckedAt: Date?
@@ -204,7 +206,7 @@ final class AppModel: ObservableObject {
         case .noProfile: return "Добавьте сервер"
         case .idle: return "Не подключено"
         case .connecting: return "Подключение…"
-        case .connected: return selective ? "Подключено" : "Защищено"
+        case .connected: return "Подключено"
         case .reconnecting: return "Переподключение…"
         case .killSwitch: return "Интернет заблокирован"
         case .error: return accessDenied ? "Доступ закрыт" : "Не удалось подключиться"
@@ -224,11 +226,12 @@ final class AppModel: ObservableObject {
         case .killSwitch: return accessDenied ? "Доступ закрыт сервером. Нажмите «Отключиться», чтобы вернуть интернет." : "Нажмите «Отключиться», чтобы снять блокировку интернета."
         case .error: return errorText ?? "Соединение не установлено. Проверьте доступ, срок, квоту и выбранный транспорт."
         default:
-            if view == .idle, let last = lastAttempt[server.id] { return server.name + " · Последняя попытка: " + last }
-            if view == .connected && attemptPath.contains("→") { return server.name + " · " + attemptPath + " подключён" }
-            var parts = [server.name, Server.transportTitle(server.effectiveTransport)]
-            if server.isAuto { parts.append("авто") }
-            if let ms = pings[server.id]?.milliseconds { parts.append("\(ms) мс") }
+            // Short enough for a narrow column; the full wording is in statusHint. No ping: the selected row shows it.
+            if view == .idle, let last = lastAttempt[server.id], !SessionStats.attemptIsPlainSuccess(last) {
+                return server.name + " · " + SessionStats.shortAttempt(last)
+            }
+            var parts = [server.name]
+            parts.append(view == .connected && attemptPath.contains("→") ? SessionStats.shortAttempt(attemptPath) : Server.transportTitle(server.effectiveTransport))
             if view == .connected && selective { parts.append("выборочно") }
             return parts.joined(separator: " · ")
         }
@@ -236,20 +239,34 @@ final class AppModel: ObservableObject {
 
     /// The session sends only the set's sites and programs through the VPN («Только через VPN»).
     var selective: Bool { (isActive ? attemptRouting : state.selectedRuleSet.routing)?.mode == "selective" }
-    /// The tooltip of the status: what «Подключено» means in selective mode.
+    /// The tooltip of the status: the full last attempt, and what «Подключено» means in selective mode.
     var statusHint: String {
-        guard view == .connected, selective else { return "" }
-        let routing = attemptRouting ?? state.selectedRuleSet.routing
-        var parts: [String] = []
-        if !routing.destinations.isEmpty { parts.append(Plural.addresses(routing.destinations.count)) }
-        if !routing.applications.isEmpty { parts.append(Plural.form(routing.applications.count, "программа", "программы", "программ")) }
-        return "Через VPN идут только сайты и программы набора" + (parts.isEmpty ? "" : " (" + parts.joined(separator: ", ") + ")") + ", остальное — напрямую."
+        var lines: [String] = []
+        if let server = selectedServer {
+            if view == .idle, let last = lastAttempt[server.id], !SessionStats.attemptIsPlainSuccess(last) { lines.append("Последняя попытка: " + last) }
+            if view == .connected && attemptPath.contains("→") { lines.append(attemptPath + " подключён") }
+        }
+        if view == .connected, selective {
+            let routing = attemptRouting ?? state.selectedRuleSet.routing
+            var parts: [String] = []
+            if !routing.destinations.isEmpty { parts.append(Plural.addresses(routing.destinations.count)) }
+            if !routing.applications.isEmpty { parts.append(Plural.form(routing.applications.count, "программа", "программы", "программ")) }
+            lines.append("Через VPN идут только сайты и программы набора" + (parts.isEmpty ? "" : " (" + parts.joined(separator: ", ") + ")") + ", остальное — напрямую.")
+        }
+        return lines.joined(separator: "\n")
     }
-    /// «За сеанс ↓ 1,8 ГБ · ↑ 210,0 МБ» under the speed graph, when the tunnel counters could be read.
-    var sessionTotals: String? {
-        guard let traffic = traffic else { return nil }
-        return "За сеанс ↓ " + SessionStats.bytes(traffic.down) + " · ↑ " + SessionStats.bytes(traffic.up)
+    /// The tooltip of the speed plot: the session totals and the peak of the last minute.
+    var sessionTip: String {
+        guard let traffic = traffic else { return "Нет данных счётчика VPN" }
+        var tip = "За сеанс  ↓ " + SessionStats.bytes(traffic.down) + "   ↑ " + SessionStats.bytes(traffic.up) + "\nГрафик за 60 секунд"
+        if let down = downHistory.max(), let up = upHistory.max(), down > 0 || up > 0 {
+            tip += " · пик ↓ " + SessionStats.bitRate(down) + " · ↑ " + SessionStats.bitRate(up)
+        }
+        if !countersLive { tip += "\nСчётчик VPN сейчас не отвечает" }
+        return tip
     }
+    /// The session panel shows the running session while the tunnel is up, the last one otherwise.
+    var sessionLive: Bool { view == .connected || view == .reconnecting }
     /// Route servers of the selected server's session, by server id: what goes through them and their state.
     var routeMarks: [String: RouteMark] {
         var marks: [String: RouteMark] = [:]
@@ -261,14 +278,24 @@ final class AppModel: ObservableObject {
         return marks
     }
 
-    var sessionLine: String? {
-        if let start = sessionStart, view == .connected || view == .reconnecting || view == .killSwitch {
-            return "В сети " + SessionStats.duration(Int64(now.timeIntervalSince(start)))
+    /// «00:42:17» in the header of «Текущая сессия».
+    var sessionClock: String {
+        guard let start = sessionStart else { return "—" }
+        return SessionStats.duration(Int64(now.timeIntervalSince(start)))
+    }
+    /// «Последняя сессия»: duration, received and sent; «—» where nothing is known.
+    var lastSessionRows: (duration: String, down: String, up: String, hint: String) {
+        guard let end = state.lastSessionEnd else { return ("—", "—", "—", "Завершённых сессий пока нет") }
+        let known = state.lastSessionDown > 0 || state.lastSessionUp > 0
+        var when = ""
+        if let date = Account.parseDate(end) {
+            let formatter = DateFormatter(); formatter.locale = Locale(identifier: "ru_RU"); formatter.dateFormat = "d MMMM, HH:mm"
+            when = formatter.string(from: date)
         }
-        guard !isActive, state.lastSessionEnd != nil, state.lastSessionSeconds > 0 || state.lastSessionDown > 0 else { return nil }
-        var line = "Последняя сессия: " + SessionStats.span(state.lastSessionSeconds)
-        if state.lastSessionDown > 0 || state.lastSessionUp > 0 { line += " · ↓ " + SessionStats.bytes(state.lastSessionDown) + " · ↑ " + SessionStats.bytes(state.lastSessionUp) }
-        return line
+        let hint = [state.lastSessionServer ?? "", when].filter { !$0.isEmpty }.joined(separator: ", закончилась ")
+        return (SessionStats.duration(state.lastSessionSeconds),
+                known ? SessionStats.bytes(state.lastSessionDown) : "—",
+                known ? SessionStats.bytes(state.lastSessionUp) : "—", hint)
     }
 
     func toggle() {
@@ -316,7 +343,7 @@ final class AppModel: ObservableObject {
 
     private func open(_ profile: Profile, _ server: Server) {
         EngineLog.start("connect transport=" + profile.transport + " app=" + AppInfo.version + " engine=" + EngineSpec.version)
-        tunnel = nil; meterStarted = false; traffic = nil; downHistory = []; upHistory = []; downRate = 0; upRate = 0
+        tunnel = nil; meterStarted = false; traffic = nil; downHistory = []; upHistory = []; downRate = 0; upRate = 0; countersLive = false
         connectedServerId = server.id
         session = HelperSession(profile: profile, onMessage: { [weak self] message in self?.handle(message) }, onEnd: { [weak self] in self?.ended() })
         if session == nil { connectedServerId = nil; fail("Помощник не отвечает. Переустановите его в «Настройках»."); return }
@@ -468,7 +495,8 @@ final class AppModel: ObservableObject {
                 traffic = (meter.down, meter.up); downRate = meter.downRate; upRate = meter.upRate
                 downHistory.append(meter.downRate); upHistory.append(meter.upRate)
                 if downHistory.count > 60 { downHistory.removeFirst(); upHistory.removeFirst() }
-            }
+                countersLive = true
+            } else { countersLive = false }
         }
         if now.timeIntervalSince(lastSubscriptionCheck) > 600 { refreshDueSubscriptions() }
     }
@@ -498,6 +526,11 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// «IP VPN» when the whole traffic goes through the tunnel and the address was checked through it.
+    var ipCaption: String {
+        guard view == .connected, !selective, !state.hidePublicIp, case .known = ip else { return "Ваш IP" }
+        return "IP VPN"
+    }
     /// The «Ваш IP» value and its explanation.
     var ipLine: (text: String, hint: String, canRetry: Bool) {
         if state.hidePublicIp { return ("не проверяется", "Проверка внешнего IP выключена в «Настройках».", false) }
@@ -714,6 +747,7 @@ extension AppModel {
         upHistory = up
         downRate = downHistory.last ?? 0
         upRate = upHistory.last ?? 0
+        countersLive = true
         for (i, server) in state.servers.enumerated() { pings[server.id] = PingValue(milliseconds: [38, 47, 61, 112][i % 4], detail: "") }
         pingCheckedAt = now.addingTimeInterval(-120)
         ip = .known(PublicIp(address: "203.0.113.24", country: "NL"))
