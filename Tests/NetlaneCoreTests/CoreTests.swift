@@ -326,11 +326,13 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(SessionStats.duration(42 * 60 + 17), "00:42:17"); XCTAssertEqual(SessionStats.duration(100 * 3600 + 5), "100:00:05"); XCTAssertEqual(SessionStats.duration(-5), "00:00:00")
         XCTAssertEqual(SessionStats.bytes(0), "0 Б"); XCTAssertEqual(SessionStats.bytes(1023), "1023 Б"); XCTAssertEqual(SessionStats.bytes(1024), "1,0 КБ")
         XCTAssertEqual(SessionStats.bytes(1024 * 1024 - 1), "1,0 МБ"); XCTAssertEqual(SessionStats.bytes(1932735283), "1,8 ГБ")
-        XCTAssertEqual(SessionStats.rate(1_677_721.6), "1,6 МБ/с")
-        XCTAssertEqual(SessionStats.line(seconds: 2537, traffic: (1932735283, 220200960)), "00:42:17 · ↓ 1,8 ГБ · ↑ 210,0 МБ")
-        XCTAssertEqual(SessionStats.line(seconds: 5, traffic: nil), "00:00:05")
+        XCTAssertEqual(SessionStats.bitRate(4_800_000), "38,4 Мбит/с"); XCTAssertEqual(SessionStats.bitRate(512), "4 Кбит/с")
+        XCTAssertEqual(SessionStats.bitRate(0), "0 Кбит/с"); XCTAssertEqual(SessionStats.bitRate(124_990), "1,0 Мбит/с")
+        XCTAssertTrue(SessionStats.attemptIsPlainSuccess("HTTP/3 · подключено"))
+        XCTAssertFalse(SessionStats.attemptIsPlainSuccess("HTTP/3 не подключился → HTTP/2 · подключено"))
+        XCTAssertFalse(SessionStats.attemptIsPlainSuccess("HTTP/3 · соединение не установлено"))
+        XCTAssertEqual(SessionStats.shortAttempt("HTTP/3 не подключился → HTTP/2 · подключено"), "HTTP/3 → HTTP/2 · подключено")
         XCTAssertEqual(SessionStats.ago(30), "только что"); XCTAssertEqual(SessionStats.ago(125), "2 мин назад")
-        XCTAssertEqual(SessionStats.span(30), "меньше минуты"); XCTAssertEqual(SessionStats.span(3 * 3600 + 5 * 60), "3 ч 05 мин")
     }
     func testTrafficMeter() {
         var meter = TrafficMeter()

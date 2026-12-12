@@ -1,30 +1,38 @@
 import SwiftUI
 import NetlaneCore
 
-/// «Подключение»: status and the big button in the middle, the locations under them, and the
-/// «Подключение» block on the right. Both columns stay where they are in every state.
+/// «Подключение»: two equal columns. On the left the status, the big button and the locations; on the right
+/// the IP, the rule set and the transport, then the session: the running one with its speed plot, or the last
+/// one while disconnected. The session header stands level with the locations header, the divider ends with
+/// the taller column, and nothing moves on connect or disconnect. The same page as the Windows client 0.9.18.
 /// As on Windows, the spare height of a tall window goes above and below the content, not only below it.
 struct HomeView: View {
     @EnvironmentObject var model: AppModel
+    @State private var heights: [HomeSlot: CGFloat] = [:]
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: 28) {
+            HStack(alignment: .top, spacing: 0) {
                 VStack(spacing: 0) {
-                    StatusBlock()
-                    LocationTable().padding(.top, 22)
+                    StatusBlock().reportHeight(.status)
+                    LocationTable().padding(.top, HomeView.tableGap)
                 }
-                .frame(minWidth: 340, idealWidth: 360, maxWidth: 400)
-                // Both states are laid out and the hidden one only made invisible, so the column is as
-                // tall as the taller of them and failing or connecting never moves the page.
+                .reportHeight(.left)
+                .frame(maxWidth: .infinity)
+                .padding(.trailing, 12)
+                Rectangle().fill(Theme.lineStrong).frame(width: 1, height: max(heights[.left] ?? 0, heights[.right] ?? 0))
+                // Both states are laid out and the hidden one only made invisible, so failing or connecting
+                // never moves the page; the divider follows the visible one.
                 ZStack(alignment: .topLeading) {
-                    ConnectionBlock().shown(model.view != .error)
-                    ErrorBlock().shown(model.view == .error)
+                    ConnectionBlock(rowsHeight: (heights[.status] ?? 0) + HomeView.tableGap)
+                        .reportHeight(.right, model.view != .error).shown(model.view != .error)
+                    ErrorBlock().reportHeight(.right, model.view == .error).shown(model.view == .error)
                 }
-                .frame(width: 276)
-                .padding(.top, 14)
+                .frame(maxWidth: .infinity)
+                .padding(.leading, 17)
             }
-            .padding(.horizontal, 24).padding(.vertical, 26)
+            .onPreferenceChange(HomeHeights.self) { heights = $0 }
+            .padding(.leading, 20).padding(.trailing, 18).padding(.vertical, 26)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             Rectangle().fill(Theme.line).frame(height: 1).padding(.horizontal, 24)
             HStack {
@@ -39,6 +47,25 @@ struct HomeView: View {
             .padding(.horizontal, 26).frame(height: 32)
         }
     }
+
+    /// Between the status block and the locations table.
+    static let tableGap: CGFloat = 22
+}
+
+/// Heights the page lines up by: the status block, both columns.
+enum HomeSlot: Hashable { case status, left, right }
+struct HomeHeights: PreferenceKey {
+    static var defaultValue: [HomeSlot: CGFloat] = [:]
+    static func reduce(value: inout [HomeSlot: CGFloat], nextValue: () -> [HomeSlot: CGFloat]) {
+        value.merge(nextValue()) { max($0, $1) }
+    }
+}
+private extension View {
+    func reportHeight(_ slot: HomeSlot, _ visible: Bool = true) -> some View {
+        background(GeometryReader { geometry in
+            Color.clear.preference(key: HomeHeights.self, value: visible ? [slot: geometry.size.height] : [:])
+        })
+    }
 }
 
 private struct StatusBlock: View {
@@ -48,11 +75,7 @@ private struct StatusBlock: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                ZStack {
-                    if model.view == .connected { Circle().fill(Theme.protected.opacity(0.2)).frame(width: 20, height: 20) }
-                    Circle().fill(Theme.dot(model.view)).frame(width: 10, height: 10)
-                }
-                .frame(width: 20, height: 20)
+                Circle().fill(Theme.dot(model.view)).frame(width: 11, height: 11)
                 Text(model.statusTitle).font(.system(size: 24, weight: .semibold)).foregroundColor(Theme.ink)
             }
             .help(model.statusHint)
@@ -60,6 +83,7 @@ private struct StatusBlock: View {
                 .font(.system(size: 12)).foregroundColor(model.view == .error ? Theme.danger : Theme.muted)
                 .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 8)
+                .help(model.statusHint)
             if let note = model.routeNote {
                 Text(note)
                     .font(.system(size: 12)).foregroundColor(Theme.warning)
@@ -71,9 +95,6 @@ private struct StatusBlock: View {
                 .keyboardShortcut(.defaultAction)
                 .frame(width: 240)
                 .padding(.top, 18)
-            Text(model.sessionLine ?? " ")
-                .font(.system(size: 11)).foregroundColor(Theme.muted).monospacedDigit()
-                .padding(.top, 14)
         }
         .frame(maxWidth: .infinity)
     }
@@ -105,7 +126,8 @@ private struct StatusBlock: View {
     }
 }
 
-/// Locations: flag, name, transport, ping. A click selects (and switches a running VPN).
+/// Locations: flag, name, ping. A click selects (and switches a running VPN). The transport is in the
+/// status line and in the switch on the right.
 private struct LocationTable: View {
     @EnvironmentObject var model: AppModel
 
@@ -113,7 +135,6 @@ private struct LocationTable: View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 Text("Локация").frame(maxWidth: .infinity, alignment: .leading)
-                Text("Транспорт").frame(width: 84, alignment: .leading)
                 Text("Пинг").frame(width: 46, alignment: .trailing)
                 Button(action: { model.checkPings() }) {
                     Image(systemName: "arrow.clockwise").font(.system(size: 10, weight: .semibold))
@@ -179,7 +200,6 @@ private struct LocationTable: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Text(Server.transportTitle(server.isAuto ? "auto" : server.effectiveTransport)).font(.system(size: 12)).foregroundColor(Theme.muted).frame(width: 84, alignment: .leading)
                 Text(pingText)
                     .font(.system(size: 12)).foregroundColor(Theme.ping(level)).monospacedDigit()
                     .frame(width: 68, alignment: .trailing)
@@ -197,56 +217,96 @@ private struct LocationTable: View {
     }
 }
 
-/// The right column: how the session is set up, and its speed while it runs.
+/// The right column: how the next session is set up, then the session itself.
 private struct ConnectionBlock: View {
     @EnvironmentObject var model: AppModel
+    /// The height of the status block and its gap: the three rows are centred in it, so the session
+    /// header below them stands level with the locations header.
+    let rowsHeight: CGFloat
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SectionTitle(text: "Подключение")
-            row("Ваш IP") {
-                let line = model.ipLine
-                Button(action: { if line.canRetry { model.refreshIp() } }) {
-                    Text(line.text).font(.system(size: 12)).foregroundColor(Theme.muted).lineLimit(1).truncationMode(.middle)
-                }
-                .buttonStyle(.plain).help(line.hint)
-            }
-            row("Набор правил") {
-                DropdownButton(title: model.state.selectedRuleSet.name) {
-                    let selected = model.state.selectedRuleSet.id
-                    var items: [DropdownItem] = model.state.availableRuleSets.map { set in
-                        .item(set.name, checked: set.id == selected) { model.select(ruleSet: set.id) }
+            VStack(spacing: 0) {
+                row(model.ipCaption) {
+                    let line = model.ipLine
+                    Button(action: { if line.canRetry { model.refreshIp() } }) {
+                        Text(line.text).font(.system(size: 12)).foregroundColor(Theme.ink).lineLimit(1).truncationMode(.middle)
                     }
-                    items.append(.separator)
-                    items.append(.item("Настроить наборы…") { model.page = .rules })
-                    return items
+                    .buttonStyle(.plain).help(line.hint)
                 }
-                .frame(maxWidth: 170, alignment: .trailing)
-                .help("Набор правил маршрутизации. Переключение во время работы VPN переподключает его.")
-            }
-            if let server = model.selectedServer {
+                row("Набор правил") {
+                    DropdownButton(title: model.state.selectedRuleSet.name) {
+                        let selected = model.state.selectedRuleSet.id
+                        var items: [DropdownItem] = model.state.availableRuleSets.map { set in
+                            .item(set.name, checked: set.id == selected) { model.select(ruleSet: set.id) }
+                        }
+                        items.append(.separator)
+                        items.append(.item("Настроить наборы…") { model.page = .rules })
+                        return items
+                    }
+                    .frame(maxWidth: 180, alignment: .trailing)
+                    .help("Набор правил маршрутизации. Переключение во время работы VPN переподключает его.")
+                }
                 row("Транспорт") {
-                    SegmentedChoice(options: [Choice("auto", "Авто"), Choice("http2", "HTTP/2"), Choice("http3", "HTTP/3")],
-                                    selected: server.isAuto ? "auto" : server.effectiveTransport) { model.setTransport($0, for: server.id) }
-                        .frame(width: 192)
-                        .help("Авто: сначала HTTP/3, а если сеть его не пропускает — HTTP/2; запасной HTTP/2 держится 6 часов, потом снова пробуется HTTP/3. HTTP/3 (QUIC, UDP) ровнее для звонков и видео, HTTP/2 (TCP) — если сеть режет UDP. Во время работы VPN переключение переподключает его.")
+                    if let server = model.selectedServer {
+                        SegmentedChoice(options: [Choice("auto", "Авто"), Choice("http2", "HTTP/2"), Choice("http3", "HTTP/3")],
+                                        selected: server.isAuto ? "auto" : server.effectiveTransport) { model.setTransport($0, for: server.id) }
+                            .frame(width: 180)
+                            .help("Авто: сначала HTTP/3, а если сеть его не пропускает — HTTP/2; запасной HTTP/2 держится 6 часов, потом снова пробуется HTTP/3. HTTP/3 (QUIC, UDP) ровнее для звонков и видео, HTTP/2 (TCP) — если сеть режет UDP. Во время работы VPN переключение переподключает его.")
+                    } else {
+                        Text("—").font(.system(size: 12)).foregroundColor(Theme.faint)
+                    }
                 }
             }
+            .frame(minHeight: rowsHeight, alignment: .center)
             // Kill Switch and DNS are set once and live in «Настройки».
-            Rectangle().fill(Theme.line).frame(height: 1)
-            // Laid out in every state (only hidden when idle), so the page keeps its place on connect.
-            SpeedGraph(down: model.downHistory, up: model.upHistory, downRate: model.downRate, upRate: model.upRate, totals: model.sessionTotals)
-                .padding(.top, 12)
-                .shown(model.view == .connected || model.view == .reconnecting)
+            sessionHeader
+            // Both are laid out in every state and the hidden one only made invisible, so the page keeps its place.
+            ZStack(alignment: .topLeading) {
+                SpeedGraph(down: model.downHistory, up: model.upHistory, downRate: model.downRate, upRate: model.upRate, live: model.countersLive)
+                    .help(model.sessionTip)
+                    .shown(model.sessionLive)
+                lastSession.shown(!model.sessionLive)
+            }
         }
+    }
+
+    /// Level with «Локация · Пинг» on the left: the same height and hairline.
+    private var sessionHeader: some View {
+        let live = model.sessionLive
+        return VStack(spacing: 0) {
+            HStack {
+                Text(live ? "Текущая сессия" : "Последняя сессия")
+                Spacer()
+                if live { Text(model.sessionClock).monospacedDigit() }
+            }
+            .font(.system(size: 11)).foregroundColor(Theme.faint)
+            .padding(.horizontal, 4).frame(height: 26)
+            Rectangle().fill(Theme.line).frame(height: 1)
+        }
+        .help(live ? "" : model.lastSessionRows.hint)
+    }
+
+    private var lastSession: some View {
+        let last = model.lastSessionRows
+        return VStack(spacing: 0) {
+            row("Длительность") { value(last.duration) }
+            row("Получено") { value(last.down) }
+            row("Отправлено") { value(last.up) }
+        }
+    }
+
+    private func value(_ text: String) -> some View {
+        Text(text).font(.system(size: 12)).foregroundColor(text == "—" ? Theme.faint : Theme.ink).monospacedDigit()
     }
 
     private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         HStack {
-            Text(title).font(.system(size: 13)).foregroundColor(Theme.ink)
+            Text(title).font(.system(size: 13)).foregroundColor(Theme.muted).lineLimit(1).fixedSize()
             Spacer(minLength: 8)
             content()
         }
+        .padding(.horizontal, 4)
         .frame(height: 36)
     }
 }

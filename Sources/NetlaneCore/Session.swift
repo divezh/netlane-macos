@@ -15,11 +15,21 @@ public enum SessionStats {
         while (number * 10).rounded() / 10 >= 1024 && unit < units.count - 1 { number /= 1024; unit += 1 }
         return String(format: "%.1f", number).replacingOccurrences(of: ".", with: ",") + " " + units[unit]
     }
-    public static func rate(_ bytesPerSecond: Double) -> String { bytes(Int64(bytesPerSecond.rounded())) + "/с" }
-    /// «В сети 00:42:17 · ↓ 1,8 ГБ · ↑ 210,0 МБ»; traffic only when the tunnel counters could be read.
-    public static func line(seconds: Int64, traffic: (down: Int64, up: Int64)?) -> String {
-        guard let traffic = traffic else { return duration(seconds) }
-        return duration(seconds) + " · ↓ " + bytes(traffic.down) + " · ↑ " + bytes(traffic.up)
+    /// Speed in decimal bits, as providers count it: «38,4 Мбит/с»; under one megabit «640 Кбит/с»,
+    /// so an idle tunnel does not read «0,0». The same wording as the Windows client.
+    public static func bitRate(_ bytesPerSecond: Double) -> String {
+        let kilobits = max(0, bytesPerSecond) * 8 / 1000
+        if kilobits.rounded() < 1000 { return String(format: "%.0f", kilobits.rounded()) + " Кбит/с" }
+        return String(format: "%.1f", kilobits / 1000).replacingOccurrences(of: ".", with: ",") + " Мбит/с"
+    }
+    /// The result of the last attempt is worth the status line only after a fallback or a failure:
+    /// a plain success is already the last session on the right.
+    public static func attemptIsPlainSuccess(_ attempt: String) -> Bool {
+        !attempt.contains("→") && attempt.hasSuffix(" · подключено")
+    }
+    /// «HTTP/3 не подключился → HTTP/2 · подключено» as «HTTP/3 → HTTP/2 · подключено», to fit a narrow column.
+    public static func shortAttempt(_ attempt: String) -> String {
+        attempt.replacingOccurrences(of: " не подключился → ", with: " → ")
     }
     /// «2 мин», for the age of a subscription in the navigation; «только что» under a minute.
     public static func age(_ seconds: Double) -> String {
@@ -34,12 +44,6 @@ public enum SessionStats {
         if seconds < 3600 { return "\(Int(seconds / 60)) мин назад" }
         if seconds < 86400 { return "\(Int(seconds / 3600)) ч назад" }
         return "\(Int(seconds / 86400)) дн назад"
-    }
-    /// «меньше минуты», «42 мин», «3 ч 05 мин» — the length of the last session.
-    public static func span(_ seconds: Int64) -> String {
-        if seconds < 60 { return "меньше минуты" }
-        if seconds < 3600 { return "\(seconds / 60) мин" }
-        return "\(seconds / 3600) ч " + String(format: "%02lld", (seconds / 60) % 60) + " мин"
     }
 }
 
