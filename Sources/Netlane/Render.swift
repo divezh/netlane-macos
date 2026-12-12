@@ -78,7 +78,7 @@ enum Render {
         app.appearance = NSAppearance(named: .darkAqua)
         do {
             try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
-            let window = NSSize(width: 920, height: 560)
+            let window = NSSize(width: 920, height: 610)
             let model = AppModel(demo: try demoState())
             model.showDemoSession()
             for (name, page) in [("home", Page.home), ("rules", Page.rules)] {
