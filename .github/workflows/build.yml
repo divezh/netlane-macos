@@ -64,7 +64,16 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: engine/dist
-          key: engine-${{ hashFiles('engine/build-engine.sh', 'engine/upstream/*.patch', 'Sources/NetlaneCore/Session.swift') }}
+          key: engine-${{ hashFiles('engine/build-engine.sh', 'engine/upstream/*.patch', 'Sources/NetlaneCore/EngineSpec.swift') }}
+
+      # The owner's Mac cannot build the engine: the runner user has no rights to Homebrew. A changed engine
+      # is built once on a hosted runner and is restored from the cache on the Mac afterwards, so a miss
+      # here stops at once with what to do instead of failing halfway through brew install.
+      - name: The engine comes from the cache on the Mac
+        if: steps.cache.outputs.cache-hit != 'true' && runner.environment == 'self-hosted'
+        run: |
+          echo "::error::The engine changed (cache key ${{ steps.cache.outputs.cache-primary-key }}) and the owner's Mac cannot build it. Run the workflow once on a hosted runner: gh workflow run build.yml --ref $GITHUB_REF_NAME -f runner=github (add -f tag=vX.Y.Z for a release). Later runs on the Mac restore the engine from the cache."
+          exit 1
 
       - name: Conan cache
         id: conan

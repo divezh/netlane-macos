@@ -18,7 +18,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="${ENGINE_SOURCE:-$ROOT/.build/engine-src}"
 COMMIT=232f151ea9864849a422666f1ce73ddc1bb4de3a
-VERSION_LABEL="$(sed -n 's/.*public static let version = "\(.*\)"/\1/p' "$ROOT/Sources/NetlaneCore/Session.swift" | head -1)"
+VERSION_LABEL="$(sed -n 's/.*public static let version = "\(.*\)"/\1/p' "$ROOT/Sources/NetlaneCore/EngineSpec.swift" | head -1)"
 OUT="$ROOT/engine/dist"
 
 if [ ! -d "$SRC/.git" ]; then
