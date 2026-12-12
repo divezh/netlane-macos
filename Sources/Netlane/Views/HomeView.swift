@@ -12,6 +12,40 @@ struct HomeView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            GeometryReader { geometry in
+                let station = stationHeight(geometry.size.height)
+                VStack(spacing: 0) {
+                    columns.frame(width: geometry.size.width, height: geometry.size.height - (station > 0 ? station + 8 : 0))
+                    if station > 0 {
+                        StationStrip().frame(height: station).padding(.leading, 20).padding(.trailing, 18).padding(.bottom, 8)
+                    }
+                }
+            }
+            Rectangle().fill(Theme.line).frame(height: 1).padding(.horizontal, 24)
+            HStack {
+                Text("v" + AppInfo.version)
+                Spacer()
+                if model.settingsPending {
+                    Text("Новые правила или DNS")
+                    Button("Переподключиться и применить") { model.applyNetworkSettings() }
+                }
+            }
+            .font(.system(size: 11)).foregroundColor(Theme.faint)
+            .padding(.horizontal, 26).frame(height: 32)
+        }
+    }
+
+    /// The winter station takes only the room the columns leave: up to 124 pt (62 picture rows at 2×, down to
+    /// the moon and the Netlane sign), and below 100 pt it hides instead of squeezing the page. None on an
+    /// error or without servers, as on Windows.
+    private func stationHeight(_ total: CGFloat) -> CGFloat {
+        guard StationArt.shared != nil, model.selectedServer != nil, model.view != .error,
+              let left = heights[.left], let right = heights[.right] else { return 0 }
+        let room = total - max(left, right) - 52 - 12 - 8
+        return room >= 100 ? min(room, 124) : 0
+    }
+
+    private var columns: some View {
             HStack(alignment: .top, spacing: 0) {
                 VStack(spacing: 0) {
                     StatusBlock().reportHeight(.status)
@@ -34,18 +68,6 @@ struct HomeView: View {
             .onPreferenceChange(HomeHeights.self) { heights = $0 }
             .padding(.leading, 20).padding(.trailing, 18).padding(.vertical, 26)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-            Rectangle().fill(Theme.line).frame(height: 1).padding(.horizontal, 24)
-            HStack {
-                Text("v" + AppInfo.version)
-                Spacer()
-                if model.settingsPending {
-                    Text("Новые правила или DNS")
-                    Button("Переподключиться и применить") { model.applyNetworkSettings() }
-                }
-            }
-            .font(.system(size: 11)).foregroundColor(Theme.faint)
-            .padding(.horizontal, 26).frame(height: 32)
-        }
     }
 
     /// Between the status block and the locations table.

@@ -322,10 +322,26 @@ final class SubscriptionTests: XCTestCase {
 }
 
 final class SessionTests: XCTestCase {
-    func testFormats() {
+    func testFormats() throws {
         XCTAssertEqual(SessionStats.duration(42 * 60 + 17), "00:42:17"); XCTAssertEqual(SessionStats.duration(100 * 3600 + 5), "100:00:05"); XCTAssertEqual(SessionStats.duration(-5), "00:00:00")
         XCTAssertEqual(SessionStats.bytes(0), "0 Б"); XCTAssertEqual(SessionStats.bytes(1023), "1023 Б"); XCTAssertEqual(SessionStats.bytes(1024), "1,0 КБ")
         XCTAssertEqual(SessionStats.bytes(1024 * 1024 - 1), "1,0 МБ"); XCTAssertEqual(SessionStats.bytes(1932735283), "1,8 ГБ")
+        // Station.bin: palette BGRA -> RGBA, 320 gzip frames to raw DEFLATE, optional gzip fields skipped.
+        let plain = Data(hex: "1f8b08000000000000ffedc13101000000c2a0f54fed610da0000000000000000000000000000000000000000000000000000000000000006e7128d15b007d0000")
+        let named = Data(hex: "1f8b08080000000000ff6672616d652e62696e00edc13101000000c2a0f54fed610da0000000000000000000000000000000000000000000000000000000000000006e7128d15b007d0000")
+        var station = Data((0..<256).flatMap { [UInt8($0), 1, 2, 255] })
+        for i in 0..<StationAtlas.frameCount {
+            let member = i == 7 ? named : plain
+            withUnsafeBytes(of: UInt32(member.count).littleEndian) { station.append(contentsOf: $0) }
+            station.append(member)
+        }
+        let atlas = try StationAtlas(station)
+        XCTAssertEqual(atlas.frames.count, 320); XCTAssertEqual(Array(atlas.palette[20..<24]), [2, 1, 5, 255])
+        XCTAssertEqual(atlas.frames[0].count, plain.count - 18); XCTAssertEqual(atlas.frames[7], atlas.frames[0])
+        XCTAssertThrowsError(try StationAtlas(station.prefix(5000)))
+        XCTAssertEqual(StationAtlas.frame(at: 0), 0); XCTAssertEqual(StationAtlas.frame(at: 12.84), 1)
+        XCTAssertEqual(StationAtlas.placement(width: 670, height: 124), StationAtlas.Placement(scale: 2, columns: 335, rows: 62, sourceX: 32, sourceY: 18))
+        XCTAssertEqual(StationAtlas.placement(width: 1005, height: 186)?.scale, 3)
         XCTAssertEqual(SessionStats.bitRate(4_800_000), "38,4 Мбит/с"); XCTAssertEqual(SessionStats.bitRate(512), "4 Кбит/с")
         XCTAssertEqual(SessionStats.bitRate(0), "0 Кбит/с"); XCTAssertEqual(SessionStats.bitRate(124_990), "1,0 Мбит/с")
         XCTAssertTrue(SessionStats.attemptIsPlainSuccess("HTTP/3 · подключено"))
@@ -685,5 +701,14 @@ final class RouteNoticeTests: XCTestCase {
         XCTAssertEqual(RouteNotice.note(names: names, down: [1, 0]), RouteNotice.text("Москва"))
         XCTAssertNil(RouteNotice.note(names: names, down: [5]))
         XCTAssertTrue(RouteNotice.text("Польша").contains("«Польша»"))
+    }
+}
+
+extension Data {
+    /// Test fixtures written as hex.
+    init(hex: String) {
+        var bytes: [UInt8] = [], digits = Array(hex)
+        while digits.count >= 2 { bytes.append(UInt8(String(digits[0...1]), radix: 16)!); digits.removeFirst(2) }
+        self.init(bytes)
     }
 }
