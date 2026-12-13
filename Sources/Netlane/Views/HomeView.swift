@@ -35,14 +35,14 @@ struct HomeView: View {
         }
     }
 
-    /// The winter station takes only the room the columns leave: up to 124 pt (62 picture rows at 2×, down to
+    /// The winter station takes only the room the columns leave: up to 100 pt (50 picture rows at 2×, down to
     /// the moon and the Netlane sign), and below 100 pt it hides instead of squeezing the page. None on an
     /// error or without servers, as on Windows.
     private func stationHeight(_ total: CGFloat) -> CGFloat {
         guard StationArt.shared != nil, model.selectedServer != nil, model.view != .error,
               let left = heights[.left], let right = heights[.right] else { return 0 }
         let room = total - max(left, right) - 52 - 12 - 8
-        return room >= 100 ? min(room, 124) : 0
+        return room >= 100 ? 100 : 0
     }
 
     private var columns: some View {
