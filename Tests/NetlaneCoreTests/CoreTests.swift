@@ -509,8 +509,8 @@ final class CoexistenceTests: XCTestCase {
         XCTAssertEqual(Coexistence.excludedRoutes(routes), ["198.51.100.0/24", "203.0.113.20/32"],
                        "full-tunnel halves, private and reject routes stay with Netlane's rules")
         XCTAssertEqual(Coexistence.excludedRoutes((0..<200).map { "203.0.\($0).0/24" }).count, Coexistence.maxExcluded)
-        let detected = Coexistence.detect(interfaceNames: ["en0", "lo0", "utun4", "ppp0"], netstat: { self.netstat })
-        XCTAssertEqual(detected.names, ["ppp0", "utun4"])
+        let detected = Coexistence.detect(interfaceNames: ["en0", "lo0", "utun0", "utun1", "utun4", "ppp0"], netstat: { self.netstat })
+        XCTAssertEqual(detected.names, ["ppp0", "utun4"], "system utuns without IPv4 routes are not other VPNs")
         XCTAssertEqual(detected.excluded, ["198.51.100.0/24", "203.0.113.20/32"])
         XCTAssertTrue(Coexistence.detect(interfaceNames: ["en0"], netstat: { XCTFail("no netstat without another VPN"); return nil }).names.isEmpty)
     }
