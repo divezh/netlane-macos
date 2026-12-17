@@ -55,7 +55,12 @@ final class ProfileTests: XCTestCase {
         p.dnsServers = ["1.1.1.1", "tls://dns.example"]
         p.routing = Routing(mode: "selective", destinations: ["Example.com", "10.1.0.0/16"], applications: [AppRule(name: "telegram.exe", action: "vpn")])
         let config = try p.engineConfig()
-        XCTAssertTrue(config.hasPrefix("loglevel = \"info\"\nkillswitch_enabled = true\ndns_all_through_vpn = true\nvpn_mode = \"selective\"\nexclusions = ["))
+        XCTAssertTrue(config.hasPrefix("loglevel = \"info\"\nkillswitch_enabled = false\ndns_all_through_vpn = true\nvpn_mode = \"selective\"\nexclusions = ["))
+        // Kill Switch applies only when everything goes through the VPN.
+        var general = p; general.routing = Routing(mode: "general", destinations: [])
+        XCTAssertTrue(try general.engineConfig().hasPrefix("loglevel = \"info\"\nkillswitch_enabled = true\n"))
+        general.killSwitch = false
+        XCTAssertTrue(try general.engineConfig().hasPrefix("loglevel = \"info\"\nkillswitch_enabled = false\n"))
         p.dnsServers = []
         XCTAssertFalse(try p.engineConfig().contains("dns_all_through_vpn"))
         p.dnsServers = ["1.1.1.1", "tls://dns.example"]

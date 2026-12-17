@@ -207,7 +207,10 @@ public struct Profile: Codable, Equatable, Sendable {
             if socksPort != 0 { table.applications = [] }
             return table.destinations.isEmpty && table.applications.isEmpty ? "" : table.viaTable(proxy)
         }.joined()
-        return "loglevel = \"info\"\nkillswitch_enabled = " + (socksPort == 0 && copy.killSwitch ? "true" : "false") + "\n" + dnsEverywhere + routing.keys
+        // Kill Switch only when everything goes through the VPN. In a selective session most traffic is direct by
+        // design; a dropped tunnel would cut it all off, not just the rule set's sites (Windows 0.9.22 likewise).
+        let killSwitch = socksPort == 0 && copy.killSwitch && copy.routing.mode != "selective"
+        return "loglevel = \"info\"\nkillswitch_enabled = " + (killSwitch ? "true" : "false") + "\n" + dnsEverywhere + routing.keys
             + (socksPort == 0 ? routing.applicationRules : "") + endpoint + listener + via
     }
 
