@@ -69,7 +69,10 @@ public enum Coexistence {
     public static func detect(interfaceNames: Set<String>, netstat: () -> String?) -> (names: [String], excluded: [String]) {
         let foreign = Set(interfaceNames.filter(isForeignTunnel))
         guard !foreign.isEmpty, let table = netstat() else { return (foreign.sorted(), []) }
-        return (foreign.sorted(), excludedRoutes(foreignRoutes(netstat: table, interfaces: foreign)))
+        // macOS keeps utun interfaces of its own (iCloud Private Relay, Continuity and the like) with only IPv6
+        // link-local addresses. A VPN beside Netlane is one that carries IPv4 routes; the others are not named.
+        let active = foreign.filter { !foreignRoutes(netstat: table, interfaces: [$0]).isEmpty }
+        return (active.sorted(), excludedRoutes(foreignRoutes(netstat: table, interfaces: active)))
     }
 }
 

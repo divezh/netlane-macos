@@ -10,7 +10,7 @@ struct NetlaneApp: App {
 
     var body: some Scene {
         Window("Netlane", id: "main") {
-            MainWindow().environmentObject(model)
+            MainWindow().environmentObject(model).background(WindowOpenerCapture())
         }
         .defaultSize(width: 920, height: 610)
         .windowResizability(.contentMinSize)
@@ -56,6 +56,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         !AppModel.shared.state.keepInMenuBar
+    }
+    // A click on the Dock icon after the window was closed (the app stays in the menu bar): SwiftUI does not
+    // bring a closed single-window scene back by itself, so the click did nothing.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            if let open = WindowOpener.open { open() } else { NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil) }
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        return true
+    }
+}
+
+/// SwiftUI opens scenes only through a view's `openWindow`; the app delegate has none. The main window keeps the
+/// action here when it first appears (also at a hidden start, before it is closed), for the Dock click.
+@MainActor
+enum WindowOpener {
+    static var open: (() -> Void)?
+}
+
+@available(macOS 13.0, *)
+struct WindowOpenerCapture: View {
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        Color.clear.frame(width: 0, height: 0).onAppear { WindowOpener.open = { openWindow(id: "main") } }
     }
 }
 
