@@ -698,6 +698,58 @@ final class HomeLookTests: XCTestCase {
     }
 }
 
+final class FakeDnsTests: XCTestCase {
+    func testRange() {
+        XCTAssertTrue(FakeDns.isFake("198.18.2.113")); XCTAssertTrue(FakeDns.isFake("198.19.255.254"))
+        XCTAssertFalse(FakeDns.isFake("198.17.0.1")); XCTAssertFalse(FakeDns.isFake("198.20.0.1")); XCTAssertFalse(FakeDns.isFake("5.23.53.99")); XCTAssertFalse(FakeDns.isFake("::1"))
+    }
+
+    func testPin() {
+        let fake: (String) -> [String] = { _ in ["198.18.2.113"] }, real: (String) -> [String] = { _ in ["5.23.53.99"] }
+        var p = Profile(); p.hostname = "trust.example.net"; p.address = "trust.example.net:443"
+        XCTAssertEqual(FakeDns.pin(&p, system: fake, doh: real), .pinned("5.23.53.99"))
+        XCTAssertEqual(p.address, "5.23.53.99:443"); XCTAssertEqual(p.hostname, "trust.example.net")
+        p.address = "trust.example.net:443"
+        XCTAssertEqual(FakeDns.pin(&p, system: real, doh: { _ in XCTFail("DoH must not be asked"); return [] }), .none)
+        XCTAssertEqual(p.address, "trust.example.net:443")
+        XCTAssertEqual(FakeDns.pin(&p, system: { _ in [] }, doh: real), .none)
+        XCTAssertEqual(FakeDns.pin(&p, system: fake, doh: fake), .failed)
+        XCTAssertEqual(p.address, "trust.example.net:443")
+        p.address = "203.0.113.7:443"
+        XCTAssertEqual(FakeDns.pin(&p, system: fake, doh: real), .none)
+        p.address = "trust.example.net"
+        XCTAssertEqual(FakeDns.pin(&p, system: fake, doh: real), .pinned("5.23.53.99"))
+        XCTAssertEqual(p.address, "5.23.53.99")
+    }
+
+    func testParseAnswer() {
+        let json = #"{"Status":0,"Answer":[{"name":"trust.example.net","type":5,"TTL":300,"data":"edge.example.net."},{"name":"edge.example.net","type":1,"TTL":300,"data":"5.23.53.99"},{"name":"edge.example.net","type":1,"TTL":300,"data":"5.23.53.99"}]}"#
+        XCTAssertEqual(FakeDns.parseAnswer(Data(json.utf8)), ["5.23.53.99"])
+        XCTAssertEqual(FakeDns.parseAnswer(Data(#"{"Status":3}"#.utf8)), [])
+        XCTAssertEqual(FakeDns.parseAnswer(Data(#"{"Answer":[{"type":1,"data":"not-an-ip"}]}"#.utf8)), [])
+        XCTAssertEqual(FakeDns.parseAnswer(Data()), [])
+    }
+}
+
+final class HintTests: XCTestCase {
+    func testClassify() {
+        XCTAssertEqual(Hints.classify("Сервер подписки не ответил за 15 секунд.", accessDenied: false), .subscription)
+        XCTAssertEqual(Hints.classify("Сервер подписки недоступен: The request timed out.", accessDenied: false), .subscription)
+        XCTAssertEqual(Hints.classify("HTTP/2 — соединение не установлено.", accessDenied: false), .connection)
+        XCTAssertEqual(Hints.classify("Соединение прервано: движок остановился. Подробности — в «Журнале».", accessDenied: false), .connection)
+        XCTAssertEqual(Hints.classify(nil, accessDenied: false), .connection)
+        XCTAssertEqual(Hints.classify("HTTP/2 — соединение не установлено.", accessDenied: true), .accessDenied)
+        XCTAssertEqual(Hints.classify("Помощник уже занят другой сессией VPN.", accessDenied: false), .other)
+    }
+
+    func testTips() {
+        XCTAssertTrue(Hints.offersTransport(.connection))
+        XCTAssertFalse(Hints.offersTransport(.subscription)); XCTAssertFalse(Hints.offersTransport(.accessDenied))
+        XCTAssertFalse(Hints.tips(.subscription).contains { $0.contains("HTTP/") }, "A subscription error does not suggest a transport")
+        for kind in FailureKind.allCases { XCTAssertFalse(Hints.tips(kind).isEmpty) }
+    }
+}
+
 final class RouteNoticeTests: XCTestCase {
     func testNoteStaysForTheFirstDownRouteAndClears() {
         let names = ["Москва", "Польша"]
