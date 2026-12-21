@@ -65,6 +65,7 @@ struct SettingsView: View {
                     .padding(.vertical, 6)
                 }
                 group("Обновления") {
+                    ToggleRow(title: "Обновлять автоматически", detail: "Новая версия ставится сама: при запуске или в строке меню, когда VPN выключен.", isOn: flag(\.autoUpdate))
                     HStack {
                         Text(model.updateStatus ?? "Версия " + AppInfo.version).font(.system(size: 12)).foregroundColor(Theme.muted).fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)

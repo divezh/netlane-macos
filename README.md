@@ -54,6 +54,6 @@ PATH="$lint_tools:$HOME/.cargo/bin:$PATH" scripts/build-app.sh
 # → dist/Netlane-macos.pkg и .zip
 ```
 
-Релиз: поднять версию в `Sources/NetlaneCore/Support.swift` и CHANGELOG, опубликовать релиз `vX.Y.Z` — Actions соберёт его; установленные клиенты увидят его как обновление.
+Релиз: поднять версию в `Sources/NetlaneCore/Support.swift` и CHANGELOG, опубликовать релиз `vX.Y.Z` — Actions соберёт его. Установленные клиенты скачают его сами и поставят через сутки после публикации (`UpdatePolicy`), а по кнопке «Обновить» — сразу. Плохой релиз за эти сутки замените следующим.
 
 [MIT](LICENSE) · [сторонние компоненты](THIRD_PARTY_NOTICES.md) · об уязвимостях пишите приватно через [Security advisories](https://github.com/divezh/netlane-macos/security/advisories/new)

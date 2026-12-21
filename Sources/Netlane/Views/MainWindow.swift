@@ -93,7 +93,7 @@ struct Sidebar: View {
             }
             Spacer()
             if let update = model.update {
-                Button("Доступна v" + update.version) { model.showUpdate = true }
+                Button(model.updateReady ? "Обновление готово" : "Доступна v" + update.version) { model.showUpdate = true }
                     .buttonStyle(LinkButtonStyle()).padding(.horizontal, 12).padding(.bottom, 8)
             }
             Rectangle().fill(Theme.line).frame(height: 1).padding(.horizontal, 4)
@@ -194,16 +194,17 @@ struct UpdateSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            PageHeader(title: "Доступна версия " + (model.update?.version ?? ""), subtitle: "Установлена " + AppInfo.version + ". Архив проверяется по SHA-256, после установки Netlane откроется снова.")
+            PageHeader(title: (model.updateReady ? "Готова версия " : "Доступна версия ") + (model.update?.version ?? ""), subtitle: "Установлена " + AppInfo.version + ". Архив проверяется по SHA-256, после установки Netlane откроется снова.")
             if let notes = model.update?.notes { Text(notes).font(.system(size: 12)).foregroundColor(Theme.muted).fixedSize(horizontal: false, vertical: true) }
+            if model.isActive { Text("VPN отключится на время перезапуска.").font(.system(size: 11)).foregroundColor(Theme.faint) }
             if let status = model.updateStatus, model.installingUpdate || status.contains("Не удалось") || status.contains("Перенесите") || status.contains("сумма") {
                 Text(status).font(.system(size: 11)).foregroundColor(Theme.warning).fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) {
                 Button("Страница релизов") { if let url = URL(string: UpdateFeed.releasesPage) { NSWorkspace.shared.open(url) } }.buttonStyle(LinkButtonStyle())
                 Spacer()
-                Button("Позже") { model.postponeUpdate(); dismiss() }.buttonStyle(QuietButtonStyle()).keyboardShortcut(.cancelAction)
-                Button(model.installingUpdate ? "Устанавливаю…" : "Обновить") { model.installUpdate() }
+                Button("Позже") { model.showUpdate = false; dismiss() }.buttonStyle(QuietButtonStyle()).keyboardShortcut(.cancelAction)
+                Button(model.installingUpdate ? "Устанавливаю…" : model.updateReady ? "Перезапустить сейчас" : "Обновить") { model.installUpdate() }
                     .buttonStyle(QuietButtonStyle(tint: Theme.accent)).keyboardShortcut(.defaultAction).disabled(model.installingUpdate)
             }
         }
