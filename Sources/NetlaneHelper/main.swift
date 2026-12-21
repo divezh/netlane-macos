@@ -213,6 +213,17 @@ func endpointAddresses(_ host: String) -> [String] {
     return result
 }
 
+/// Another VPN in fake-IP mode (Clash/mihomo, sing-box, v2rayN) answers the server's name with
+/// 198.18.x.x: the session dials the real IP from DNS-over-HTTPS instead (NetlaneCore.FakeDns).
+func pinFakeDns(_ profile: inout Profile, peer: Peer) {
+    let host = profile.endpoint.host
+    switch FakeDns.pin(&profile, system: endpointAddresses, doh: { FakeDns.overHttps($0) { peer.send(.log($0)) } }) {
+    case .pinned(let ip): peer.send(.log("dns: \(host) — поддельный адрес другого VPN или прокси (fake-IP 198.18.x.x); подключаюсь к \(ip) по DNS-over-HTTPS"))
+    case .failed: peer.send(.log("dns: \(host) — поддельный адрес другого VPN или прокси (fake-IP 198.18.x.x); настоящий узнать не удалось"))
+    case .none: break
+    }
+}
+
 /// One route engine of the session: its process and where its config lies.
 final class RouteEngine {
     let index: Int
@@ -252,7 +263,8 @@ final class Session {
         if getuid() == 0 && (info.st_uid != 0 || (info.st_mode & 0o022) != 0) { throw FormatError("Файл движка доступен для записи не только администратору. Переустановите помощник в «Настройках».") }
     }
 
-    func run(_ profile: Profile) {
+    func run(_ input: Profile) {
+        var profile = input
         do {
             try checkEngine()
             // Other VPNs up now keep their networks (Coexistence).
@@ -264,9 +276,12 @@ final class Session {
             // Panel server routes: one more engine per route server, a SOCKS5 proxy on the loopback that the
             // main engine hands those sites and programs to. Their endpoints stay out of the main tunnel, or
             // their tunnels would run inside it.
+            pinFakeDns(&profile, peer: peer)
             let routes = profile.routes ?? SessionRoutes()
             var proxies: [ViaProxy] = [], endpoints: [String] = []
-            for (index, route) in routes.via.enumerated() {
+            for (index, original) in routes.via.enumerated() {
+                var route = original
+                pinFakeDns(&route.server, peer: peer)
                 let proxy = ViaProxy(port: try freeLoopbackPort())
                 proxies.append(proxy)
                 let addresses = endpointAddresses(route.server.endpoint.host)

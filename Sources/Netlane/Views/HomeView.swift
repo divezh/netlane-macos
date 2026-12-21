@@ -338,12 +338,13 @@ private struct ErrorBlock: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
+        let kind = Hints.classify(model.errorText, accessDenied: model.accessDenied)
         VStack(alignment: .leading, spacing: 10) {
             SectionTitle(text: "Что случилось")
             Text(model.errorText ?? "Соединение не установлено.").font(.system(size: 12)).foregroundColor(Theme.ink).fixedSize(horizontal: false, vertical: true)
             Text("Что попробовать").font(.system(size: 11)).foregroundColor(Theme.faint).padding(.top, 4)
             VStack(alignment: .leading, spacing: 5) {
-                ForEach(["Обновите подписку: доступ или адрес сервера могли измениться.", "Смените транспорт: HTTP/2, если сеть режет UDP.", "Выберите другую локацию.", "Проверьте срок доступа и остаток трафика на странице «Серверы»."], id: \.self) { tip in
+                ForEach(Hints.tips(kind), id: \.self) { tip in
                     Text("· " + tip).font(.system(size: 12)).foregroundColor(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -353,7 +354,7 @@ private struct ErrorBlock: View {
                     .background(RoundedRectangle(cornerRadius: 8).fill(Theme.card))
             }
             HStack(spacing: 8) {
-                if let server = model.selectedServer {
+                if Hints.offersTransport(kind), let server = model.selectedServer {
                     DropdownButton(title: "Сменить транспорт") {
                         [.item("Авто", checked: server.isAuto) { model.setTransport("auto", for: server.id) },
                          .item("HTTP/2", checked: !server.isAuto && server.effectiveTransport == "http2") { model.setTransport("http2", for: server.id) },
