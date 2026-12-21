@@ -192,6 +192,7 @@ final class AppModel: ObservableObject {
             log.append(LogLine(id: logCounter, text: line, isError: line.contains(" ERROR ") || EngineEvent.isFailure(line)))
             // The helper sends each line before its event, so this is known before .connectionError arrives.
             if EngineEvent.isAccessDenied(line) { accessDenied = true; sawFailure = true; errorText = EngineEvent.accessDeniedText }
+            else if line.hasSuffix(FakeDns.failedMark) && !accessDenied { errorText = FakeDns.failedText }
         }
         if log.count > 1500 { log.removeFirst(log.count - 1200) }
         EngineLog.write(text)

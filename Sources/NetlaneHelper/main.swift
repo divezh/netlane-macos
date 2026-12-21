@@ -186,40 +186,13 @@ func freeLoopbackPort() throws -> Int {
     return Int(UInt16(bigEndian: address.sin_port))
 }
 
-/// IPv4 addresses the route engine dials for its server: the literal, or what the system resolves now.
-func endpointAddresses(_ host: String) -> [String] {
-    var literal = in_addr()
-    if inet_pton(AF_INET, host, &literal) == 1 { return host.hasPrefix("127.") ? [] : [host] }
-    if host.contains(":") { return [] }   // IPv6 literal: the tunnel takes no IPv6 endpoints
-    var hints = addrinfo()
-    hints.ai_family = AF_INET
-    hints.ai_socktype = streamSocket
-    var list: UnsafeMutablePointer<addrinfo>?
-    guard getaddrinfo(host, nil, &hints, &list) == 0 else { return [] }
-    defer { freeaddrinfo(list) }
-    var result: [String] = []
-    var item = list
-    while let current = item {
-        if let raw = current.pointee.ai_addr, current.pointee.ai_family == AF_INET {
-            var address = raw.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
-            var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            if inet_ntop(AF_INET, &address, &text, socklen_t(INET_ADDRSTRLEN)) != nil {
-                let value = String(cString: text)
-                if !value.hasPrefix("127."), !result.contains(value) { result.append(value) }
-            }
-        }
-        item = current.pointee.ai_next
-    }
-    return result
-}
-
 /// Another VPN in fake-IP mode (Clash/mihomo, sing-box, v2rayN) answers the server's name with
 /// 198.18.x.x: the session dials the real IP from DNS-over-HTTPS instead (NetlaneCore.FakeDns).
-func pinFakeDns(_ profile: inout Profile, peer: Peer) {
+func pinFakeDns(_ profile: inout Profile, peer: Peer, doh: (String) -> [String]) {
     let host = profile.endpoint.host
-    switch FakeDns.pin(&profile, system: endpointAddresses, doh: { FakeDns.overHttps($0) { peer.send(.log($0)) } }) {
+    switch FakeDns.pin(&profile, system: endpointAddresses, doh: doh) {
     case .pinned(let ip): peer.send(.log("dns: \(host) — поддельный адрес другого VPN или прокси (fake-IP 198.18.x.x); подключаюсь к \(ip) по DNS-over-HTTPS"))
-    case .failed: peer.send(.log("dns: \(host) — поддельный адрес другого VPN или прокси (fake-IP 198.18.x.x); настоящий узнать не удалось"))
+    case .failed: peer.send(.log("dns: \(host) — поддельный адрес другого VPN или прокси (fake-IP 198.18.x.x); " + FakeDns.failedMark))
     case .none: break
     }
 }
@@ -248,6 +221,7 @@ final class Session {
     private let state = NSLock()
     private var stopping = false
     private var finished = false
+    private var launched = false
     private var sawError = false
     private var tunnelSent = false
     private var before = Set<String>()
@@ -276,12 +250,16 @@ final class Session {
             // Panel server routes: one more engine per route server, a SOCKS5 proxy on the loopback that the
             // main engine hands those sites and programs to. Their endpoints stay out of the main tunnel, or
             // their tunnels would run inside it.
-            pinFakeDns(&profile, peer: peer)
+            // The lookup may take seconds, so «stop» is listened to from here on, not only while the engine runs.
+            Thread.detachNewThread { [self] in self.watchClient() }
+            let peer = self.peer
+            let doh = FakeDns.forSession { FakeDns.overHttps($0, cancelled: { self.isStopping }, log: { peer.send(.log($0)) }) }
+            pinFakeDns(&profile, peer: peer, doh: doh)
             let routes = profile.routes ?? SessionRoutes()
             var proxies: [ViaProxy] = [], endpoints: [String] = []
             for (index, original) in routes.via.enumerated() {
                 var route = original
-                pinFakeDns(&route.server, peer: peer)
+                if !isStopping { pinFakeDns(&route.server, peer: peer, doh: doh) }
                 let proxy = ViaProxy(port: try freeLoopbackPort())
                 proxies.append(proxy)
                 let addresses = endpointAddresses(route.server.endpoint.host)
@@ -297,16 +275,22 @@ final class Session {
             unlink(configPath)
             guard FileManager.default.createFile(atPath: configPath, contents: Data(config.utf8), attributes: [.posixPermissions: 0o600]) else { throw FormatError("Не удалось записать настройки сессии.") }
             peer.send(.log("session.toml (пароль скрыт):\n" + Profile.mask(config)))
-            try startRouteEngines()
+            if !isStopping { try startRouteEngines() }
             before = tunnelInterfaces()
             process.executableURL = URL(fileURLWithPath: options.enginePath)
             process.arguments = ["--config", configPath]
             process.currentDirectoryURL = URL(fileURLWithPath: options.runDirectory)
             let output = Pipe()
             process.standardOutput = output; process.standardError = output; process.standardInput = FileHandle.nullDevice
-            try process.run()
+            guard try launch() else {
+                stopRouteEngines()
+                state.lock(); finished = true; state.unlock()
+                peer.send(.log("остановлено до запуска движка"))
+                peer.send(.event(.stopped, detail: nil))
+                removeConfigs()
+                return
+            }
             peer.send(.event(.started, detail: nil))
-            Thread.detachNewThread { [self] in self.watchClient() }
             pump(output.fileHandleForReading)
             process.waitUntilExit()
             stopRouteEngines()
@@ -319,8 +303,24 @@ final class Session {
             peer.send(.event(.helperError, detail: (error as? FormatError)?.message ?? error.localizedDescription))
             state.lock(); finished = true; state.unlock()
         }
+        removeConfigs()
+    }
+
+    private func removeConfigs() {
         unlink(configPath)
         for engine in routeEngines { unlink(engine.configPath) }
+    }
+
+    private var isStopping: Bool { state.lock(); defer { state.unlock() }; return stopping }
+
+    /// Starts the main engine unless the session was already asked to stop. Under the lock: a «stop» either
+    /// comes first and nothing starts, or finds a running engine to signal.
+    private func launch() throws -> Bool {
+        state.lock(); defer { state.unlock() }
+        if stopping { return false }
+        try process.run()
+        launched = true
+        return true
     }
 
     /// The route engines start first, so that their proxies listen by the time the main engine needs them.
@@ -420,8 +420,11 @@ final class Session {
         state.lock()
         if stopping || finished { state.unlock(); return }
         stopping = true
+        let running = launched
         state.unlock()
         peer.send(.event(.stopping, detail: nil))
+        // Signalling a process that was never started is a crash; run() sees the flag and ends by itself.
+        if !running { return }
         process.interrupt()
         for engine in routeEngines where engine.process.isRunning { engine.process.interrupt() }
         for second in 1...30 {
