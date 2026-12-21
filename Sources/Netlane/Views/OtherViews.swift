@@ -18,7 +18,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 18) {
                 PageHeader(title: "Настройки")
                 group("Защита") {
-                    ToggleRow(title: "Kill Switch", detail: "Блокировать интернет, если VPN оборвался. Обычная сеть вернётся после «Отключиться». Действует, когда весь трафик идёт через VPN; с набором «Только список через VPN» не включается.",
+                    ToggleRow(title: "Kill Switch", detail: "Блокирует интернет при обрыве VPN. Только в режиме «весь трафик через VPN».",
                               isOn: Binding(get: { model.state.killSwitch }, set: { model.setKillSwitch($0) }))
                     ToggleRow(title: "Anti-DPI", detail: "Дополнительные меры против распознавания VPN. Включайте при обрывах и блокировках.", isOn: flag(\.antiDpi))
                     Text("Kill Switch и Anti-DPI применяются при следующем подключении.").font(.system(size: 11)).foregroundColor(Theme.faint)

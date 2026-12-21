@@ -9,7 +9,7 @@ import FoundationNetworking
 /// address is asked over DNS-over-HTTPS instead and the session dials it; the hostname stays in
 /// the profile for the TLS name.
 public enum FakeDns {
-    public enum Outcome: Equatable { case none, pinned(String), failed }
+    public enum Outcome: Equatable, Sendable { case none, pinned(String), failed }
 
     /// By IP first: their names would be answered by the same fake DNS. The named ones still work
     /// through the other VPN's own tunnel, which maps its fake IPs back to the names.
@@ -56,26 +56,68 @@ public enum FakeDns {
         return result
     }
 
-    /// The first resolver that answers wins; each gets 5 seconds.
-    public static func overHttps(_ host: String, log: (String) -> Void = { _ in }) -> [String] {
+    /// The helper's log line when the real address stays unknown; the app shows `failedText` for it.
+    public static let failedMark = "настоящий узнать не удалось"
+    public static let failedText = "Другой VPN или прокси подменяет адреса (fake-IP 198.18.x.x), и настоящий адрес сервера узнать не удалось."
+
+    public static let lookupLimit: TimeInterval = 5
+
+    /// All resolvers are asked at once and the first address wins. The whole lookup ends within
+    /// `lookupLimit`, whatever they do, or as soon as `cancelled` says so (the user disconnected).
+    public static func overHttps(_ host: String, cancelled: () -> Bool = { false }, log: @escaping @Sendable (String) -> Void = { _ in }) -> [String] {
         guard let name = host.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: ".-"))) else { return [] }
-        for resolver in resolvers {
-            guard let url = URL(string: resolver + name) else { continue }
-            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = lookupLimit; configuration.timeoutIntervalForResource = lookupLimit
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        return first(resolvers, limit: lookupLimit, cancelled: cancelled) { resolver, done in
+            guard let url = URL(string: resolver + name) else { done([]); return }
+            var request = URLRequest(url: url)
             request.setValue("application/dns-json", forHTTPHeaderField: "Accept")
-            let done = DispatchSemaphore(value: 0)
-            let box = Box()
-            URLSession.shared.dataTask(with: request) { data, _, error in
-                if let data { box.found = parseAnswer(data) }
-                if let error { box.error = error.localizedDescription }
-                done.signal()
+            session.dataTask(with: request) { data, _, error in
+                // The losers are cancelled once there is an answer: that is not a failure.
+                if let error, (error as? URLError)?.code != .cancelled { log("dns: \(url.host ?? resolver): \(error.localizedDescription)") }
+                done(data.map(parseAnswer) ?? [])
             }.resume()
-            if done.wait(timeout: .now() + 6) == .timedOut { log("dns: \(url.host ?? resolver) не ответил"); continue }
-            if !box.found.isEmpty { return box.found }
-            if let error = box.error { log("dns: \(url.host ?? resolver): \(error)") }
         }
-        return []
     }
 
-    private final class Box: @unchecked Sendable { var found: [String] = []; var error: String? }
+    static func first(_ resolvers: [String], limit: TimeInterval, cancelled: () -> Bool, ask: (String, @escaping @Sendable ([String]) -> Void) -> Void) -> [String] {
+        let race = Race(resolvers.count)
+        for resolver in resolvers { ask(resolver) { race.finish($0) } }
+        let deadline = Date().addingTimeInterval(limit)
+        while !race.over, Date() < deadline, !cancelled() { race.wait(0.1) }
+        return race.winner
+    }
+
+    /// The lookups of one session: when DNS-over-HTTPS gives nothing for one server it is blocked, and
+    /// the session's other servers do not wait for it again.
+    public static func forSession(_ lookup: @escaping (String) -> [String]) -> (String) -> [String] {
+        var blocked = false
+        return { host in
+            if blocked { return [] }
+            let found = lookup(host)
+            blocked = found.isEmpty
+            return found
+        }
+    }
+
+    private final class Race: @unchecked Sendable {
+        private let condition = NSCondition()
+        private var left: Int
+        private var found: [String] = []
+        init(_ count: Int) { left = count }
+        func finish(_ addresses: [String]) {
+            condition.lock(); defer { condition.unlock() }
+            left -= 1
+            if found.isEmpty { found = addresses }
+            condition.broadcast()
+        }
+        func wait(_ seconds: TimeInterval) {
+            condition.lock(); defer { condition.unlock() }
+            if found.isEmpty && left > 0 { _ = condition.wait(until: Date().addingTimeInterval(seconds)) }
+        }
+        var over: Bool { condition.lock(); defer { condition.unlock() }; return !found.isEmpty || left <= 0 }
+        var winner: [String] { condition.lock(); defer { condition.unlock() }; return found }
+    }
 }

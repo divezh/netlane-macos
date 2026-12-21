@@ -46,7 +46,7 @@ enum EngineLog {
     static func start(_ header: String) {
         queue.async {
             try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if let size = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? Int, size > 262_144 { try? FileManager.default.removeItem(at: file) }
+            LogFile.rotate(file.path, limit: 262_144)
             let day = DateFormatter(); day.dateFormat = "yyyy-MM-dd HH:mm:ss"
             append("=== " + day.string(from: Date()) + " " + header + "\n")
         }
@@ -92,7 +92,15 @@ enum Latency {
     struct Result: Equatable { var milliseconds: Int?; var method: String; var detail: String }
 
     static func measure(_ profile: Profile) async -> Result {
-        let endpoint = profile.endpoint
+        // Another VPN in fake-IP mode: its made-up address answers at once and says nothing about the server.
+        let (outcome, endpoint) = await withCheckedContinuation { (continuation: CheckedContinuation<(FakeDns.Outcome, (host: String, port: Int)), Never>) in
+            DispatchQueue.global(qos: .utility).async {
+                var real = profile
+                let outcome = FakeDns.pin(&real, system: endpointAddresses, doh: { FakeDns.overHttps($0) })
+                continuation.resume(returning: (outcome, real.endpoint))
+            }
+        }
+        if outcome == .failed { return Result(milliseconds: nil, method: "", detail: FakeDns.failedText) }
         if let ms = await icmp(endpoint.host) {
             return Result(milliseconds: ms, method: "Ping", detail: "ICMP: среднее из трёх запросов. Замер с этого Mac по текущему маршруту сети.")
         }

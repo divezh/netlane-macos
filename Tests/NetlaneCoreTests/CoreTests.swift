@@ -731,6 +731,46 @@ final class FakeDnsTests: XCTestCase {
     }
 }
 
+final class FakeDnsLookupTests: XCTestCase {
+    private func later(_ seconds: Double, _ work: @escaping @Sendable () -> Void) { DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: work) }
+
+    func testRaceAndLimits() {
+        var start = Date()
+        XCTAssertEqual(FakeDns.first(["slow", "fast"], limit: 5, cancelled: { false }) { r, done in
+            if r == "fast" { done(["5.23.53.99"]) } else { self.later(3) { done([]) } }
+        }, ["5.23.53.99"])
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.5)
+        start = Date()
+        XCTAssertEqual(FakeDns.first(["a", "b"], limit: 0.3, cancelled: { false }) { _, done in self.later(3) { done(["5.23.53.99"]) } }, [])
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.5, "one limit for the whole lookup")
+        start = Date()
+        XCTAssertEqual(FakeDns.first(["a"], limit: 5, cancelled: { Date().timeIntervalSince(start) > 0.2 }) { _, done in self.later(3) { done(["5.23.53.99"]) } }, [])
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.5, "a stop request ends the lookup")
+        start = Date()
+        XCTAssertEqual(FakeDns.first(["a", "b"], limit: 5, cancelled: { false }) { _, done in done([]) }, [])
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.5, "nobody waits when every resolver failed")
+    }
+
+    func testBlockedLookupIsTriedOnce() {
+        var asked = 0
+        let lookup = FakeDns.forSession { _ in asked += 1; return [] }
+        XCTAssertEqual(lookup("a"), []); XCTAssertEqual(lookup("b"), []); XCTAssertEqual(asked, 1)
+    }
+
+    func testLogRotation() throws {
+        let path = NSTemporaryDirectory() + "netlane-log-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: path); try? FileManager.default.removeItem(atPath: path + ".1") }
+        LogFile.rotate(path, limit: 3)
+        try "ab".write(toFile: path, atomically: true, encoding: .utf8); LogFile.rotate(path, limit: 3)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        for text in ["first", "second"] {
+            try text.write(toFile: path, atomically: true, encoding: .utf8); LogFile.rotate(path, limit: 3)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+            XCTAssertEqual(try String(contentsOfFile: path + ".1", encoding: .utf8), text)
+        }
+    }
+}
+
 final class HintTests: XCTestCase {
     func testClassify() {
         XCTAssertEqual(Hints.classify("Сервер подписки не ответил за 15 секунд.", accessDenied: false), .subscription)
@@ -743,7 +783,8 @@ final class HintTests: XCTestCase {
     }
 
     func testTips() {
-        XCTAssertTrue(Hints.offersTransport(.connection))
+        XCTAssertEqual(Hints.classify(FakeDns.failedText, accessDenied: false), .fakeDns)
+        XCTAssertTrue(Hints.offersTransport(.connection)); XCTAssertFalse(Hints.offersTransport(.fakeDns))
         XCTAssertFalse(Hints.offersTransport(.subscription)); XCTAssertFalse(Hints.offersTransport(.accessDenied))
         XCTAssertFalse(Hints.tips(.subscription).contains { $0.contains("HTTP/") }, "A subscription error does not suggest a transport")
         for kind in FailureKind.allCases { XCTAssertFalse(Hints.tips(kind).isEmpty) }
