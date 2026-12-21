@@ -65,6 +65,15 @@ final class AppModel: ObservableObject {
     @Published var showUpdate = false
     @Published private(set) var updateStatus: String?
     @Published private(set) var installingUpdate = false
+    /// The new version is downloaded and checked and may install itself: only the restart is left.
+    @Published private(set) var updateReady = false
+    private var staging: Task<Void, Never>?
+    private var preparingUpdate = false
+    private var checkingUpdate = false
+    private var updatesReady = false
+    private var nextUpdateCheck = Date.distantPast
+    private var lastInstallCheck = Date.distantPast
+    private var vpnSeenAt = Date()
     /// The rule set opened on «Правила».
     @Published var editedRuleSetId: String?
 
@@ -92,14 +101,16 @@ final class AppModel: ObservableObject {
     }
     private func routeDown(_ index: Int) {
         guard let routes = attemptRoutes?.via, index >= 0, index < routes.count, routesDown.insert(index).inserted else { return }
-        let text = RouteNotice.text(routes[index].title)
+        notify("route-\(index)", RouteNotice.text(routes[index].title))
+    }
+    private func notify(_ id: String, _ text: String) {
         guard Bundle.main.bundleIdentifier != nil else { return }
         let center = UNUserNotificationCenter.current()
         center.requestAuthorization(options: [.alert]) { granted, _ in
             guard granted else { return }
             let content = UNMutableNotificationContent()
             content.title = "Netlane"; content.body = text
-            center.add(UNNotificationRequest(identifier: "route-\(index)", content: content, trigger: nil))
+            center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
         }
     }
     func applyNetworkSettings() {
@@ -142,15 +153,18 @@ final class AppModel: ObservableObject {
     }
 
     private func start() async {
+        Updater.markStarted()
+        tellAboutUpdate()
         refreshHelper()
         refreshIp()
         checkPings()
         // Every start fetches the subscriptions, as on Windows: fresh locations and rules, and the
         // panel sees the version that is running now (also right after an update).
         refreshDueSubscriptions(all: true)
-        if state.autoConnect && state.selectedServer != nil { connect() }
+        if await installAtStartup() { return }
+        if state.autoConnect && state.selectedServer != nil && session == nil && view != .connecting { connect() }
         try? await Task.sleep(nanoseconds: 3_000_000_000)
-        await checkForUpdates(manual: false)
+        updatesReady = true
     }
 
     // MARK: State
@@ -500,6 +514,7 @@ final class AppModel: ObservableObject {
             } else { countersLive = false }
         }
         if now.timeIntervalSince(lastSubscriptionCheck) > 600 { refreshDueSubscriptions() }
+        updateTick()
     }
 
     // MARK: Ping and public IP
@@ -693,31 +708,116 @@ final class AppModel: ObservableObject {
 
     // MARK: Updates
 
+    /// The app lives in the menu bar for weeks, so updates are looked for by the clock, not only at the start.
+    private func updateTick() {
+        if isActive || view == .connecting || view == .disconnecting { vpnSeenAt = now }
+        guard updatesReady else { return }
+        if now >= nextUpdateCheck { Task { await checkForUpdates(manual: false) } }
+        if now.timeIntervalSince(lastInstallCheck) >= 60 {
+            lastInstallCheck = now
+            updateReady = readyToInstall
+            Task { await installStaged(startup: false) }
+        }
+    }
+
     func checkForUpdates(manual: Bool) async {
+        nextUpdateCheck = Date().addingTimeInterval(UpdatePolicy.retryAfter)
+        checkingUpdate = true
+        defer { checkingUpdate = false }
         if manual { updateStatus = "Проверяю…" }
         do {
             let manifest = try await Updater.fetchManifest()
-            if manifest.isNewer(than: AppInfo.version) {
-                update = manifest
-                updateStatus = "Доступна версия " + manifest.version + "."
-                if manual || state.skippedUpdateVersion != manifest.version { showUpdate = true }
-            } else {
-                update = nil
-                updateStatus = "Установлена последняя версия."
-            }
+            nextUpdateCheck = Date().addingTimeInterval(UpdatePolicy.checkEvery)
+            let offered = manifest.isNewer(than: AppInfo.version)
+            update = offered ? manifest : nil
+            updateStatus = offered ? "Доступна версия " + manifest.version + "." : "Установлена последняя версия."
+            if let staged = Updater.staged(), !offered || !UpdatePolicy.isSame(staged.version, manifest.version) { Updater.dropStaged() }
+            updateReady = readyToInstall
+            if !offered { return }
+            if manual { showUpdate = true }
+            await stage(manifest)
         } catch {
             if manual { updateStatus = "Не удалось проверить обновления: " + ((error as? FormatError)?.message ?? error.localizedDescription) }
         }
     }
-    func postponeUpdate() {
-        showUpdate = false
-        if let version = update?.version { change { $0.skippedUpdateVersion = version } }
+
+    /// Downloads the offered version in the background, so that it can install itself later.
+    private func stage(_ manifest: UpdateManifest) async {
+        guard state.autoUpdate, Updater.canReplaceItself, !installingUpdate, staging == nil,
+              let published = manifest.published, !UpdatePolicy.isSame(Updater.attempted, manifest.version) else { return }
+        let task = Task {
+            do {
+                try await Updater.download(manifest) { _ in }
+                try Updater.stage(StagedUpdate(version: manifest.version, published: published, confirmed: Date()))
+            } catch {
+                Updater.log("background download: " + ((error as? FormatError)?.message ?? error.localizedDescription))
+                self.nextUpdateCheck = Date().addingTimeInterval(UpdatePolicy.retryAfter)
+            }
+        }
+        staging = task
+        await task.value
+        staging = nil
+        updateReady = readyToInstall
+    }
+
+    private var readyToInstall: Bool {
+        state.autoUpdate && Updater.canReplaceItself && UpdatePolicy.mayInstall(Updater.staged(), current: AppInfo.version, attempted: Updater.attempted, now: Date())
+    }
+    private var windowOpen: Bool { NSApp.windows.contains { $0.canBecomeMain && ($0.isVisible || $0.isMiniaturized) } }
+    /// Nobody may notice: at the start before the VPN goes on, or in the menu bar with the VPN off for a while.
+    private func quietMoment(startup: Bool) -> Bool {
+        guard session == nil, !installingUpdate, !showUpdate, !showAdd, view == .idle || view == .error || view == .noProfile else { return false }
+        return startup || (!windowOpen && Date().timeIntervalSince(vpnSeenAt) >= UpdatePolicy.vpnOffFor)
+    }
+    /// True when the app is quitting to be replaced.
+    @discardableResult
+    private func installStaged(startup: Bool) async -> Bool {
+        guard !preparingUpdate, quietMoment(startup: startup), readyToInstall, let version = Updater.staged()?.version else { return false }
+        preparingUpdate = true
+        defer { preparingUpdate = false }
+        do {
+            let executable = try await Updater.unpack(version)
+            guard quietMoment(startup: startup) else {
+                try? FileManager.default.removeItem(at: executable.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
+                return false
+            }
+            Updater.markAttempted(version)
+            Updater.log("installing \(version) " + (startup ? "at the start" : "in the menu bar"))
+            try Updater.handOver(to: executable, version: version, hidden: startup ? startHidden : true)
+            return true
+        } catch {
+            Updater.log("not installed: " + ((error as? FormatError)?.message ?? error.localizedDescription))
+            Updater.dropStaged()
+            return false
+        }
+    }
+    /// A waiting update goes in before the VPN; GitHub gets five seconds to say that a newer one replaced it.
+    private func installAtStartup() async -> Bool {
+        guard readyToInstall else { return false }
+        say("Устанавливаю обновление…")
+        let asked = Date()
+        checkingUpdate = true
+        Task { await self.checkForUpdates(manual: false) }
+        while checkingUpdate, Date().timeIntervalSince(asked) < 5 { try? await Task.sleep(nanoseconds: 100_000_000) }
+        if await installStaged(startup: true) { return true }
+        notice = nil
+        return false
+    }
+    private func tellAboutUpdate() {
+        guard state.lastVersion != AppInfo.version else { return }
+        let updated = UpdatePolicy.isNewer(AppInfo.version, than: state.lastVersion)
+        change { $0.lastVersion = AppInfo.version }
+        guard updated else { return }
+        let text = "Netlane обновлён до " + AppInfo.version
+        if startHidden { notify("updated", text) } else { say(text + ".") }
     }
     func installUpdate() {
         guard let manifest = update, !installingUpdate else { return }
         installingUpdate = true
         updateStatus = "Скачиваю версию " + manifest.version + "…"
         Task {
+            // The background download of the same archive finishes first.
+            await self.staging?.value
             do { try await Updater.install(manifest) { [weak self] stage in self?.updateStatus = stage } }
             catch {
                 self.installingUpdate = false

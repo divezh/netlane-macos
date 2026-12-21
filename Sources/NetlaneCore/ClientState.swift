@@ -135,14 +135,21 @@ public struct ClientState: Codable, Equatable, Sendable {
     public var lastSessionDown: Int64 = 0
     public var lastSessionUp: Int64 = 0
     public var lastSessionServer: String?
-    /// The version the user chose to postpone.
-    public var skippedUpdateVersion: String?
+    /// Nil or false: a new version installs itself (UpdatePolicy). Optional, like every field added later: a
+    /// missing non-optional key would make the settings of an earlier version unreadable.
+    public var manualUpdates: Bool?
+    public var autoUpdate: Bool {
+        get { manualUpdates != true }
+        set { manualUpdates = !newValue }
+    }
+    /// The version that ran last, to say once that Netlane was updated.
+    public var lastVersion: String?
     /// DNS entries left out by the last validate(); not stored.
     public var droppedDns: [String] = []
 
     enum CodingKeys: String, CodingKey {
         case version, servers, selectedServerId, ruleSets, selectedRuleSetId, dnsServers, subscriptions, killSwitch, antiDpi, openAtLogin
-        case autoConnect, keepInMenuBar, hidePublicIp, lastSessionEnd, lastSessionSeconds, lastSessionDown, lastSessionUp, lastSessionServer, skippedUpdateVersion
+        case autoConnect, keepInMenuBar, hidePublicIp, lastSessionEnd, lastSessionSeconds, lastSessionDown, lastSessionUp, lastSessionServer, manualUpdates, lastVersion
     }
 
     public init() { ensureBuiltin(); selectedRuleSetId = ruleSets[0].id }
@@ -170,7 +177,7 @@ public struct ClientState: Codable, Equatable, Sendable {
 
     public mutating func validate() throws {
         if version != ClientState.currentVersion { throw FormatError("Неизвестный формат настроек.") }
-        if AppVersion(skippedUpdateVersion) == nil { skippedUpdateVersion = nil }
+        if AppVersion(lastVersion) == nil { lastVersion = nil }
         droppedDns = []
         dnsServers = DnsSettings.sanitize(dnsServers, dropped: &droppedDns)
         ensureBuiltin()

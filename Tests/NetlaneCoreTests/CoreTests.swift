@@ -419,6 +419,41 @@ final class UpdateTests: XCTestCase {
     }
 }
 
+final class UpdatePolicyTests: XCTestCase {
+    let now = Date(timeIntervalSince1970: 1_798_000_000)
+    private func may(_ version: String, age: Double, confirmed: Double, attempted: String? = nil) -> Bool {
+        UpdatePolicy.mayInstall(StagedUpdate(version: version, published: now.addingTimeInterval(-age * 3600), confirmed: now.addingTimeInterval(-confirmed * 3600)),
+                                current: "0.9.29", attempted: attempted, now: now)
+    }
+    func testWhenAnUpdateInstallsItself() {
+        XCTAssertTrue(may("0.9.30", age: 25, confirmed: 1)); XCTAssertTrue(may("0.10.0", age: 24, confirmed: 24, attempted: "0.9.30"))
+        XCTAssertFalse(may("0.9.30", age: 23, confirmed: 1), "younger than a day")
+        XCTAssertFalse(may("0.9.30", age: 48, confirmed: 25), "GitHub has not confirmed it for a day")
+        XCTAssertFalse(may("0.9.30", age: 48, confirmed: 1, attempted: "0.9.30"), "one try per version")
+        XCTAssertFalse(may("0.9.29", age: 48, confirmed: 1)); XCTAssertFalse(may("0.9.28", age: 48, confirmed: 1))
+        XCTAssertFalse(UpdatePolicy.mayInstall(nil, current: "0.9.29", attempted: nil, now: now))
+        XCTAssertTrue(UpdatePolicy.isSame("0.9.30", "0.9.30")); XCTAssertFalse(UpdatePolicy.isSame(nil, "0.9.30")); XCTAssertFalse(UpdatePolicy.isSame("0.9.18", "0.9.30"))
+    }
+    func testPublished() throws {
+        let sha = String(repeating: "ab", count: 32)
+        let release = "{\"tag_name\":\"v0.9.30\",\"published_at\":\"2026-12-21T20:22:00Z\",\"assets\":[{\"name\":\"Netlane-macos.zip.sig\",\"browser_download_url\":\"https://github.com/a.sig\"},{\"name\":\"Netlane-macos.zip\",\"browser_download_url\":\"https://github.com/a.zip\",\"digest\":\"sha256:\(sha)\"}]}"
+        XCTAssertEqual(try UpdateFeed.parseRelease(release).published, ISO8601DateFormatter().date(from: "2026-12-21T20:22:00Z"))
+        XCTAssertNil(try UpdateFeed.parseRelease(release.replacingOccurrences(of: "published_at", with: "x")).published)
+    }
+    /// Settings written by 0.9.28 know nothing of the new fields and must stay readable.
+    func testOldSettingsStayReadable() throws {
+        var state = ClientState(); state.autoConnect = true; state.manualUpdates = nil; state.lastVersion = nil
+        var stored = try JSONSerialization.jsonObject(with: state.encoded()) as! [String: Any]
+        XCTAssertNil(stored["manualUpdates"]); XCTAssertNil(stored["lastVersion"])
+        stored["skippedUpdateVersion"] = "0.9.27"
+        var loaded = try ClientState.decoded(JSONSerialization.data(withJSONObject: stored))
+        XCTAssertTrue(loaded.autoUpdate); XCTAssertTrue(loaded.autoConnect)
+        loaded.autoUpdate = false; loaded.lastVersion = "0.9.29"
+        let again = try ClientState.decoded(loaded.encoded())
+        XCTAssertFalse(again.autoUpdate); XCTAssertEqual(again.lastVersion, "0.9.29")
+    }
+}
+
 final class SignatureTests: XCTestCase {
     /// A message signed with the real release key by `openssl dgst -sha256 -sign`.
     let probe = Data("netlane signing check\n".utf8)

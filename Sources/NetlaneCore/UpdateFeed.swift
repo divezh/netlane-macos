@@ -7,9 +7,39 @@ public struct UpdateManifest: Equatable, Sendable {
     public var notes: String?, mirror: String?
     /// The owner's signature of the archive (Netlane-macos.zip.sig): no update is installed without it.
     public var signatureUrl: String? = nil
+    /// When the release was published; without it the update never installs itself.
+    public var published: Date? = nil
     public func isNewer(than current: String) -> Bool {
         guard let offered = AppVersion(version), let mine = AppVersion(current) else { return false }
         return offered > mine
+    }
+}
+
+/// A verified archive on disk that waits for a quiet moment. `confirmed`: when GitHub last named it the latest release.
+public struct StagedUpdate: Codable, Equatable, Sendable {
+    public var version: String, published: Date, confirmed: Date
+    public init(version: String, published: Date, confirmed: Date) { self.version = version; self.published = published; self.confirmed = confirmed }
+}
+
+/// When an update may install itself. A release waits a day after publication: the owner sees a bad one first
+/// and publishes the next, which starts the day again. «Обновить» does not wait.
+public enum UpdatePolicy {
+    public static let checkEvery: TimeInterval = 6 * 3600, retryAfter: TimeInterval = 30 * 60
+    public static let quarantine: TimeInterval = 24 * 3600, confirmedFor: TimeInterval = 24 * 3600, vpnOffFor: TimeInterval = 5 * 60
+
+    public static func isSame(_ a: String?, _ b: String?) -> Bool {
+        guard let a = AppVersion(a), let b = AppVersion(b) else { return false }
+        return a == b
+    }
+    public static func isNewer(_ offered: String?, than current: String?) -> Bool {
+        guard let offered = AppVersion(offered), let current = AppVersion(current) else { return false }
+        return offered > current
+    }
+    /// `attempted`: the version that already tried to install itself on this Mac. One try: a version that did
+    /// not take must not restart the app again and again.
+    public static func mayInstall(_ staged: StagedUpdate?, current: String, attempted: String?, now: Date) -> Bool {
+        guard let staged = staged, isNewer(staged.version, than: current), !isSame(staged.version, attempted) else { return false }
+        return now.timeIntervalSince(staged.published) >= quarantine && now.timeIntervalSince(staged.confirmed) <= confirmedFor
     }
 }
 
@@ -36,6 +66,7 @@ public enum UpdateFeed {
         }
         var manifest = try validate(tag, Loose.string(asset, "browser_download_url"), sha, releaseNotes(Loose.string(root, "body")), nil)
         manifest.signatureUrl = signatureUrl
+        manifest.published = Loose.string(root, "published_at").flatMap { ISO8601DateFormatter().date(from: $0) }
         return manifest
     }
 
