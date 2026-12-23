@@ -358,6 +358,9 @@ final class AppModel: ObservableObject {
 
     private func open(_ profile: Profile, _ server: Server) {
         EngineLog.start("connect transport=" + profile.transport + " app=" + AppInfo.version + " engine=" + EngineSpec.version)
+        // The employees copy this journal, not the file: it must say which version wrote it.
+        let system = ProcessInfo.processInfo.operatingSystemVersion
+        append("Netlane " + AppInfo.version + ", macOS \(system.majorVersion).\(system.minorVersion).\(system.patchVersion), сервер " + server.hostname + ", " + Server.transportTitle(profile.transport))
         tunnel = nil; meterStarted = false; traffic = nil; downHistory = []; upHistory = []; downRate = 0; upRate = 0; countersLive = false
         connectedServerId = server.id
         session = HelperSession(profile: profile, onMessage: { [weak self] message in self?.handle(message) }, onEnd: { [weak self] in self?.ended() })
@@ -448,6 +451,8 @@ final class AppModel: ObservableObject {
         recordAttempt(text.hasPrefix(attemptPath + " — ") ? "соединение не установлено" : text)
         errorText = text
         view = .error
+        // Does the subscription answer without the VPN? If not, the advice is about the network (ErrorBlock).
+        if Hints.classify(text, accessDenied: accessDenied) == .connection, let subscription = state.subscription(of: state.selectedServer) { refresh(subscription: subscription.id, announce: false) }
         // «Авто» fell back to HTTP/2 and that failed too: the next attempt starts from HTTP/3 again.
         if triedFallback, let id = fallbackServerId, state.servers.contains(where: { $0.id == id }) { change { try $0.updateServer(id) { $0.autoTransport = nil } } }
         fallbackServerId = nil

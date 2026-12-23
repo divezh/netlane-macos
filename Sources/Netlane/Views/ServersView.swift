@@ -92,7 +92,7 @@ struct ServersView: View {
                     .font(.system(size: 11)).foregroundColor(Theme.faint).lineLimit(1)
             }
             Spacer(minLength: 8)
-            DropdownButton(title: choice == "profile" ? Server.transportTitle(server.transport) : Server.transportTitle(choice)) {
+            DropdownButton(title: choice == "profile" ? Server.transportTitle(server.transport) : Server.transportTitle(choice), width: 88) {
                 [.item("Как в профиле (" + Server.transportTitle(server.transport) + ")", checked: choice == "profile") { model.setTransport(nil, for: server.id) },
                  .item("Авто", checked: choice == "auto") { model.setTransport("auto", for: server.id) },
                  .item("HTTP/2", checked: choice == "http2") { model.setTransport("http2", for: server.id) },

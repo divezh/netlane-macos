@@ -2,7 +2,7 @@ import Foundation
 
 /// «Что попробовать» under an error: advice that fits what went wrong, not the same list for every
 /// error (a subscription that does not load has nothing to do with the transport).
-public enum FailureKind: CaseIterable, Sendable { case other, subscription, accessDenied, connection, fakeDns }
+public enum FailureKind: CaseIterable, Sendable { case other, subscription, accessDenied, connection, unreachable, fakeDns }
 
 public enum Hints {
     public static func classify(_ message: String?, accessDenied: Bool) -> FailureKind {
@@ -12,6 +12,12 @@ public enum Hints {
         if text.range(of: "подписк", options: .caseInsensitive) != nil, text.contains("не ответил") || text.contains("недоступ") || text.contains("не загрузил") { return .subscription }
         if message == nil || text.range(of: "соединение не установлено", options: .caseInsensitive) != nil || text.hasPrefix("Соединение прервано") { return .connection }
         return .other
+    }
+
+    /// The tunnel did not come up and the subscription, a plain HTTPS request without the VPN, gets no answer
+    /// either: this network does not reach our servers, another location or transport will not help.
+    public static func with(subscriptionError: String?, _ kind: FailureKind) -> FailureKind {
+        kind == .connection && subscriptionError != nil && classify(subscriptionError, accessDenied: false) == .subscription ? .unreachable : kind
     }
 
     public static func tips(_ kind: FailureKind) -> [String] {
@@ -26,6 +32,10 @@ public enum Hints {
                                   "Смените транспорт: HTTP/2, если сеть режет UDP.",
                                   "Перезагрузите роутер или подключитесь через другую сеть.",
                                   "Обновите подписку: адрес сервера мог измениться."]
+        case .unreachable: return ["Не отвечает и сервер подписки: из этой сети наши серверы недоступны.",
+                                   "Проверьте, открываются ли другие сайты.",
+                                   "Выключите роутер на 7 минут и включите: обычно провайдер выдаёт новый IP.",
+                                   "Или подключитесь через раздачу с телефона."]
         case .fakeDns: return ["Выключите другой VPN или прокси.",
                                "Или переключите в нём DNS с fake-ip на обычный режим.",
                                "Затем подключитесь ещё раз."]
