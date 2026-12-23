@@ -257,7 +257,7 @@ private struct ConnectionBlock: View {
                     .buttonStyle(.plain).help(line.hint)
                 }
                 row("Набор правил") {
-                    DropdownButton(title: model.state.selectedRuleSet.name) {
+                    DropdownButton(title: model.state.selectedRuleSet.name, width: controlWidth) {
                         let selected = model.state.selectedRuleSet.id
                         var items: [DropdownItem] = model.state.availableRuleSets.map { set in
                             .item(set.name, checked: set.id == selected) { model.select(ruleSet: set.id) }
@@ -266,14 +266,13 @@ private struct ConnectionBlock: View {
                         items.append(.item("Настроить наборы…") { model.page = .rules })
                         return items
                     }
-                    .frame(maxWidth: 180, alignment: .trailing)
                     .help("Набор правил маршрутизации. Переключение во время работы VPN переподключает его.")
                 }
                 row("Транспорт") {
                     if let server = model.selectedServer {
                         SegmentedChoice(options: [Choice("auto", "Авто"), Choice("http2", "HTTP/2"), Choice("http3", "HTTP/3")],
                                         selected: server.isAuto ? "auto" : server.effectiveTransport) { model.setTransport($0, for: server.id) }
-                            .frame(width: 180)
+                            .frame(width: controlWidth)
                             .help("Авто: сначала HTTP/3, а если сеть его не пропускает — HTTP/2; запасной HTTP/2 держится 6 часов, потом снова пробуется HTTP/3. HTTP/3 (QUIC, UDP) ровнее для звонков и видео, HTTP/2 (TCP) — если сеть режет UDP. Во время работы VPN переключение переподключает его.")
                     } else {
                         Text("—").font(.system(size: 12)).foregroundColor(Theme.faint)
@@ -292,6 +291,9 @@ private struct ConnectionBlock: View {
             }
         }
     }
+
+    /// «Набор правил» and «Транспорт» stand under each other: one width.
+    private let controlWidth: CGFloat = 180
 
     /// Level with «Локация · Пинг» on the left: the same height and hairline.
     private var sessionHeader: some View {
@@ -338,7 +340,8 @@ private struct ErrorBlock: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        let kind = Hints.classify(model.errorText, accessDenied: model.accessDenied)
+        let kind = Hints.with(subscriptionError: model.state.subscription(of: model.selectedServer)?.lastError,
+                              Hints.classify(model.errorText, accessDenied: model.accessDenied))
         VStack(alignment: .leading, spacing: 10) {
             SectionTitle(text: "Что случилось")
             Text(model.errorText ?? "Соединение не установлено.").font(.system(size: 12)).foregroundColor(Theme.ink).fixedSize(horizontal: false, vertical: true)

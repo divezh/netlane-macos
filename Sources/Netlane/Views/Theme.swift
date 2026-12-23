@@ -296,6 +296,8 @@ enum DropdownItem {
 /// under it. SwiftUI's Menu only reacts to clicks on its own text and puts any image before the text.
 struct DropdownButton: View {
     let title: String
+    /// Nil: as wide as the text. Buttons in a column get one width, or their left edges jump with the text.
+    var width: CGFloat?
     let items: () -> [DropdownItem]
     @State private var frame: CGRect = .zero
 
@@ -303,9 +305,11 @@ struct DropdownButton: View {
         Button(action: open) {
             HStack(spacing: 8) {
                 Text(title).font(.system(size: 12)).foregroundColor(Theme.ink).lineLimit(1)
+                if width != nil { Spacer(minLength: 0) }
                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundColor(Theme.faint)
             }
             .padding(.horizontal, 10)
+            .frame(width: width)
             .frame(minHeight: 28)
             .background(RoundedRectangle(cornerRadius: 8).fill(Theme.raised))
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.line))

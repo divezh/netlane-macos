@@ -817,6 +817,15 @@ final class HintTests: XCTestCase {
         XCTAssertEqual(Hints.classify("Помощник уже занят другой сессией VPN.", accessDenied: false), .other)
     }
 
+    func testSilentSubscriptionMeansTheNetwork() {
+        let silent = "Сервер подписки не ответил за 15 секунд."
+        XCTAssertEqual(Hints.with(subscriptionError: silent, .connection), .unreachable)
+        XCTAssertEqual(Hints.with(subscriptionError: nil, .connection), .connection)
+        XCTAssertEqual(Hints.with(subscriptionError: "Подписка не найдена: ссылку перевыпустили в панели или она неверна.", .connection), .connection)
+        XCTAssertEqual(Hints.with(subscriptionError: silent, .accessDenied), .accessDenied)
+        XCTAssertFalse(Hints.offersTransport(.unreachable))
+    }
+
     func testTips() {
         XCTAssertEqual(Hints.classify(FakeDns.failedText, accessDenied: false), .fakeDns)
         XCTAssertTrue(Hints.offersTransport(.connection)); XCTAssertFalse(Hints.offersTransport(.fakeDns))
