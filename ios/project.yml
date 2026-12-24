@@ -1,0 +1,109 @@
+# The Xcode project is generated from this file and is not in git: `cd ios && xcodegen`.
+name: Netlane
+options:
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+configFiles:
+  Debug: Config/Netlane.xcconfig
+  Release: Config/Netlane.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+packages:
+  Netlane:
+    path: ..
+targets:
+  # Not «Netlane»: the package next door has a Mac target and a scheme of that name.
+  NetlanePhone:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Shared
+      # The palette, the speed plot and the HTTPS requests are the Mac client's own files.
+      - path: ../Sources/Netlane/Views/Palette.swift
+        group: App/Views
+      - path: ../Sources/Netlane/Views/SpeedGraph.swift
+        group: App/Views
+      - path: ../Sources/Netlane/Services/Net.swift
+        group: App
+      - path: ../Sources/Netlane/Services/TlsPing.swift
+        group: App
+      - path: engine/dist/ENGINE-LICENSE.txt
+        buildPhase: resources
+        group: engine
+    dependencies:
+      - target: NetlaneTunnel
+      - package: Netlane
+        product: NetlaneCore
+      # Only embedded: the extension links it, and extensions may not carry frameworks of their own.
+      - framework: engine/dist/VpnClientFramework.xcframework
+        embed: true
+        link: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(NETLANE_BUNDLE_ID)
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    entitlements:
+      path: App/Netlane.entitlements
+      properties: &entitlements
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+        com.apple.security.application-groups: [$(NETLANE_APP_GROUP)]
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Netlane
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDevelopmentRegion: ru
+        CFBundleURLTypes:
+          - CFBundleURLName: Netlane
+            CFBundleURLSchemes: [tt]
+        LSApplicationCategoryType: public.app-category.utilities
+        NSCameraUsageDescription: Камера нужна, чтобы считать QR-код подписки из панели.
+        NetlaneAppGroup: $(NETLANE_APP_GROUP)
+        NetlaneTunnelId: $(NETLANE_BUNDLE_ID).tunnel
+        UILaunchScreen:
+          UIColorName: LaunchGround
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIUserInterfaceStyle: Dark
+  NetlaneTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Tunnel
+      - Shared
+    dependencies:
+      - package: Netlane
+        product: NetlaneCore
+      - framework: engine/dist/VpnClientFramework.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(NETLANE_BUNDLE_ID).tunnel
+        TARGETED_DEVICE_FAMILY: "1"
+    entitlements:
+      path: Tunnel/NetlaneTunnel.entitlements
+      properties: *entitlements
+    info:
+      path: Tunnel/Info.plist
+      properties:
+        CFBundleDisplayName: Netlane
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NetlaneAppGroup: $(NETLANE_APP_GROUP)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+schemes:
+  NetlanePhone:
+    build:
+      targets:
+        NetlanePhone: all
+    run:
+      config: Debug
+    archive:
+      config: Release

@@ -8,3 +8,4 @@ Netlane распространяется по лицензии MIT (`LICENSE`). 
 
 - https://github.com/TrustTunnel/TrustTunnelClient
 - Полный текст лицензии: `Contents/Resources/engine/LICENSE.txt` в собранном приложении.
+- iPhone: тот же движок в `VpnClientFramework.framework`, патчи — `ios/engine` и `engine/upstream` (0001, 0003, 0008); текст лицензии — в приложении, «Настройки» → «Лицензии».

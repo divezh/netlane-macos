@@ -1,0 +1,153 @@
+diff --git a/platform/apple/VpnClient/VpnClient.h b/platform/apple/VpnClient/VpnClient.h
+index 49ff9612..c2e63fc2 100644
+--- a/platform/apple/VpnClient/VpnClient.h
++++ b/platform/apple/VpnClient/VpnClient.h
+@@ -11,7 +11,17 @@ typedef void (^ConnectionInfoHandler)(NSString *state);
+ 
+ @interface VpnClient : NSObject
+ 
+-- (instancetype)initWithConfig:(NSString *)config
++/// Netlane: bytes of this client, counted where its packets pass. An app extension cannot read the counters of
++/// its own interface in 64 bits.
++@property(nonatomic, readonly) uint64_t receivedBytes;
++@property(nonatomic, readonly) uint64_t sentBytes;
++/// Netlane: the error behind the last state; empty when there was none.
++@property(atomic, readonly, copy) NSString *lastError;
++/// Netlane: the endpoint refused the credentials.
++@property(atomic, readonly) BOOL accessDenied;
++
++/// Netlane: nil when the config is not valid. Call `stop` before the last reference goes away.
++- (nullable instancetype)initWithConfig:(NSString *)config
+          connectionInfoHandler:(ConnectionInfoHandler)connectionInfoHandler
+             stateChangeHandler:(StateChangeHandler)stateChangeHandler;
+ - (instancetype)init NS_UNAVAILABLE;
+diff --git a/platform/apple/VpnClient/VpnClient.mm b/platform/apple/VpnClient/VpnClient.mm
+index e63a918c..b7f7d1e1 100644
+--- a/platform/apple/VpnClient/VpnClient.mm
++++ b/platform/apple/VpnClient/VpnClient.mm
+@@ -14,6 +14,8 @@
+ #import <ifaddrs.h>
+ #import <os/log.h>
+ 
++#include <atomic>
++
+ static ag::Logger g_logger("VPN_CLIENT");
+ 
+ NS_ASSUME_NONNULL_BEGIN
+@@ -157,17 +159,38 @@ static void NSData_VpnPacket_destructor(void *arg, uint8_t *) {
+     std::unique_ptr<ag::AutoNetworkMonitor> _network_monitor;
+     NEPacketTunnelFlow *_tunnelFlow;
+     id _readPacketsHandler;
++    std::atomic<uint64_t> _received;
++    std::atomic<uint64_t> _sent;
+ }
++@property(atomic, readwrite, copy) NSString *lastError;
++@property(atomic, readwrite) BOOL accessDenied;
+ @end
+ 
+ @implementation VpnClient
+ 
++- (uint64_t)receivedBytes {
++    return _received.load(std::memory_order_relaxed);
++}
++
++- (uint64_t)sentBytes {
++    return _sent.load(std::memory_order_relaxed);
++}
++
++- (void)noteError:(const ag::VpnError &)error {
++    self.accessDenied = error.code == ag::VPN_EC_AUTH_REQUIRED;
++    NSString *text = error.text != nullptr ? [NSString stringWithUTF8String:error.text] : nil;
++    self.lastError = error.code == ag::VPN_EC_NOERROR
++            ? @""
++            : [NSString stringWithFormat:@"%d %@", error.code, text ?: @""];
++}
++
+ - (BOOL)processClientPackets:(NSArray<NSData *> *)packets {
+     ag::VpnPackets nativePackets = {};
+     nativePackets.size = [packets count];
+     std::vector<ag::VpnPacket> buf(nativePackets.size);
+     nativePackets.data = buf.data();
+     for (size_t i = 0; i < nativePackets.size; ++i) {
++        _sent.fetch_add(packets[i].length, std::memory_order_relaxed);
+         nativePackets.data[i] = ag::VpnPacket{
+             .data = (uint8_t *) packets[i].bytes,
+             .size = (size_t) packets[i].length,
+@@ -179,7 +202,7 @@ static void NSData_VpnPacket_destructor(void *arg, uint8_t *) {
+     return _native_client->process_client_packets(nativePackets);
+ }
+ 
+-- (instancetype)initWithConfig:(NSString *)config
++- (nullable instancetype)initWithConfig:(NSString *)config
+             connectionInfoHandler:(ConnectionInfoHandler)connectionInfoHandler
+             stateChangeHandler:(StateChangeHandler)stateChangeHandler {
+     self = [super init];
+@@ -194,6 +217,10 @@ static void NSData_VpnPacket_destructor(void *arg, uint8_t *) {
+             return nil;
+         }
+         ag::vpn_post_quantum_group_set_enabled(trusttunnel_config->post_quantum_group_enabled);
++        self.lastError = @"";
++        // Netlane: the callbacks live inside the native client; a strong reference would keep this object, its
++        // threads and its network monitor for good after every reconnect.
++        __weak VpnClient *weakSelf = self;
+         ag::VpnCallbacks callbacks = {
+             .protect_handler = [](ag::SocketProtectEvent *event) {
+                 event->result = protectSocket(event)
+@@ -205,8 +232,12 @@ static void NSData_VpnPacket_destructor(void *arg, uint8_t *) {
+                     ? 0
+                     : -1;
+             },
+-            .client_output_handler = [self](ag::VpnClientOutputEvent *event) {
++            .client_output_handler = [weakSelf](ag::VpnClientOutputEvent *event) {
+                 @autoreleasepool {
++                    VpnClient *strongSelf = weakSelf;
++                    if (strongSelf == nil) {
++                        return;
++                    }
+                     size_t length = 0;
+                     for (size_t i = 0; i < event->packet.chunks_num; ++i) {
+                         length += event->packet.chunks[i].iov_len;
+@@ -215,10 +246,20 @@ static void NSData_VpnPacket_destructor(void *arg, uint8_t *) {
+                     for (size_t i = 0; i < event->packet.chunks_num; ++i) {
+                         [packet appendBytes:event->packet.chunks[i].iov_base length:event->packet.chunks[i].iov_len];
+                     }
+-                    [self->_tunnelFlow writePackets:@[packet] withProtocols:@[@(event->family)]];
++                    strongSelf->_received.fetch_add(length, std::memory_order_relaxed);
++                    [strongSelf->_tunnelFlow writePackets:@[packet] withProtocols:@[@(event->family)]];
+                 }
+             },
+-            .state_changed_handler = [stateChangeHandler](ag::VpnStateChangedEvent *event) {
++            .state_changed_handler = [weakSelf, stateChangeHandler](ag::VpnStateChangedEvent *event) {
++                @autoreleasepool {
++                    if (event->state == ag::VPN_SS_WAITING_RECOVERY) {
++                        [weakSelf noteError:event->waiting_recovery_info.error];
++                    } else if (event->state == ag::VPN_SS_CONNECTED) {
++                        [weakSelf noteError:ag::VpnError{}];
++                    } else {
++                        [weakSelf noteError:event->error];
++                    }
++                }
+                 stateChangeHandler((int)event->state);
+             },
+             .connection_info_handler = [connectionInfoHandler](ag::VpnConnectionInfoEvent *info) {
+@@ -244,7 +285,10 @@ static void NSData_VpnPacket_destructor(void *arg, uint8_t *) {
+ }
+ 
+ - (void)dealloc {
+-    _network_monitor->stop();
++    // Netlane: a client with a bad config has no monitor.
++    if (_network_monitor != nullptr) {
++        _network_monitor->stop();
++    }
+     _network_monitor = nullptr;
+ }
+ 
+@@ -275,6 +319,8 @@ static void NSData_VpnPacket_destructor(void *arg, uint8_t *) {
+ }
+ 
+ - (bool)stop {
++    // Netlane: the monitor goes first, or it could report a network change to a client that is closing.
++    _network_monitor->stop();
+     return _native_client->disconnect();
+ }
+ 

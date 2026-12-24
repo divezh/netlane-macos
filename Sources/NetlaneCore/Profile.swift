@@ -188,9 +188,7 @@ public struct Profile: Codable, Equatable, Sendable {
         let routes = copy.routes ?? SessionRoutes()
         if viaProxies.count != routes.via.count { throw FormatError("Локальные прокси маршрутов не подготовлены.") }
         for proxy in viaProxies { try proxy.validate() }
-        var endpoint = "[endpoint]\nhostname = " + Text.tomlQuote(copy.hostname) + "\naddresses = [" + Text.tomlQuote(copy.address) + "]\nhas_ipv6 = false\nusername = " + Text.tomlQuote(copy.username)
-            + "\npassword = " + Text.tomlQuote(copy.password) + "\nskip_verification = false\nupstream_protocol = " + Text.tomlQuote(copy.transport) + "\nanti_dpi = " + (copy.antiDpi ? "true" : "false") + "\n"
-        if !copy.dnsServers.isEmpty { endpoint += "dns_upstreams = [" + copy.dnsServers.map(Text.tomlQuote).joined(separator: ", ") + "]\n" }
+        let endpoint = copy.endpointConfig()
         // IPv6 is routed into the tunnel too (the engine's own default): the endpoint has no IPv6, so the
         // engine refuses it there and programs fall back to IPv4 instead of leaving past the VPN.
         let listener = socksPort == 0
@@ -212,6 +210,14 @@ public struct Profile: Codable, Equatable, Sendable {
         let killSwitch = socksPort == 0 && copy.killSwitch && copy.routing.mode != "selective"
         return "loglevel = \"info\"\nkillswitch_enabled = " + (killSwitch ? "true" : "false") + "\n" + dnsEverywhere + routing.keys
             + (socksPort == 0 ? routing.applicationRules : "") + endpoint + listener + via
+    }
+
+    /// The [endpoint] table, the same on every platform.
+    func endpointConfig() -> String {
+        var endpoint = "[endpoint]\nhostname = " + Text.tomlQuote(hostname) + "\naddresses = [" + Text.tomlQuote(address) + "]\nhas_ipv6 = false\nusername = " + Text.tomlQuote(username)
+            + "\npassword = " + Text.tomlQuote(password) + "\nskip_verification = false\nupstream_protocol = " + Text.tomlQuote(transport) + "\nanti_dpi = " + (antiDpi ? "true" : "false") + "\n"
+        if !dnsServers.isEmpty { endpoint += "dns_upstreams = [" + dnsServers.map(Text.tomlQuote).joined(separator: ", ") + "]\n" }
+        return endpoint
     }
 
     func excluded(foreignExcluded: [String]) -> [String] {

@@ -14,4 +14,10 @@ var targets: [Target] = [
 targets.append(.executableTarget(name: "Netlane", dependencies: ["NetlaneCore"]))
 #endif
 
-let package = Package(name: "Netlane", platforms: [.macOS(.v12)], targets: targets)
+let package = Package(
+    name: "Netlane",
+    platforms: [.macOS(.v12), .iOS(.v16)],
+    // The iPhone app (ios/project.yml) takes the core from here.
+    products: [.library(name: "NetlaneCore", targets: ["NetlaneCore"])],
+    targets: targets
+)
