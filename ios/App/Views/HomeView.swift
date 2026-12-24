@@ -8,6 +8,9 @@ struct HomeView: View {
         ScrollView {
             VStack(spacing: 20) {
                 status
+                #if NETLANE_TEST_APP
+                TestCard()
+                #endif
                 if model.view == .error { ErrorCard() }
                 if model.sessionLive { session }
                 if !model.state.servers.isEmpty { LocationsCard(); connection }
@@ -40,11 +43,13 @@ struct HomeView: View {
     private var session: some View {
         Card(title: "Текущая сессия") {
             Row(title: "Время") { value(model.sessionClock) }
+            #if !NETLANE_TEST_APP
             SpeedGraph(down: model.downHistory, up: model.upHistory, downRate: model.downRate, upRate: model.upRate, live: model.countersLive)
                 .padding(.horizontal, 10)
             Row(title: "За сеанс") {
                 value("↓ " + SessionStats.bytes(model.report?.received ?? 0) + "   ↑ " + SessionStats.bytes(model.report?.sent ?? 0))
             }
+            #endif
         }
     }
 

@@ -9,12 +9,14 @@ struct SettingsView: View {
     var body: some View {
         Page(title: "Настройки") {
             Card(title: "Защита") {
+                #if !NETLANE_TEST_APP
                 SwitchRow(title: "Всегда включён", detail: "iPhone сам держит VPN включённым, в том числе после перезагрузки. Начинает действовать после первого удачного подключения.",
                           isOn: model.state.autoConnect, set: { model.setAlwaysOn($0) })
                 Hairline()
                 SwitchRow(title: "Kill Switch", detail: "Не выпускает трафик мимо VPN, пока туннель переподключается. Только в режиме «весь трафик через VPN».",
                           isOn: model.state.killSwitch, set: { model.setKillSwitch($0) })
                 Hairline()
+                #endif
                 SwitchRow(title: "Anti-DPI", detail: "Дополнительные меры против распознавания VPN. Включайте при обрывах и блокировках.",
                           isOn: model.state.antiDpi, set: { model.setAntiDpi($0) })
             }

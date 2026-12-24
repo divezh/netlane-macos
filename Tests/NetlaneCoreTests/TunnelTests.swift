@@ -28,6 +28,17 @@ final class TunnelTests: XCTestCase {
         XCTAssertThrowsError(try profile.tunnelConfig(transport: "quic"))
     }
 
+    func testLocalProxyForTheTestApp() throws {
+        var profile = try Profile.import(fixture)
+        profile.dnsServers = ["1.1.1.1"]
+        let config = try profile.localConfig(transport: "http3", proxy: ViaProxy(port: 20808, password: "one-time-password-1"))
+        XCTAssertTrue(config.hasPrefix("loglevel = \"info\"\nkillswitch_enabled = false\ndns_all_through_vpn = true\n"))
+        XCTAssertTrue(config.hasSuffix("[listener.socks]\naddress = \"127.0.0.1:20808\"\nusername = \"netlane\"\npassword = \"one-time-password-1\"\n"))
+        XCTAssertFalse(config.contains("listener.tun"))
+        XCTAssertThrowsError(try profile.localConfig(transport: "http3", proxy: ViaProxy(port: 80)))
+        XCTAssertThrowsError(try profile.localConfig(transport: "http3", proxy: ViaProxy(port: 20808, password: "short")))
+    }
+
     func testDnsAddressesLeadIntoTheTunnel() throws {
         var profile = try Profile.import(fixture)
         XCTAssertEqual(TunnelSettings.dns(for: profile), ["46.243.231.30", "46.243.231.31"])

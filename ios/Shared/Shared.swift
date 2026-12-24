@@ -2,11 +2,17 @@ import Foundation
 import Security
 import NetlaneCore
 
-/// What the app and the tunnel extension have in common: the app group's folder and the keychain item.
+/// What the app and the tunnel extension have in common: the app group's folder and the keychain item. The test
+/// app has no extension and no group (a free Apple account), so it keeps both to itself.
 enum Shared {
     static let group = Bundle.main.object(forInfoDictionaryKey: "NetlaneAppGroup") as? String ?? ""
     /// Nil only when the app group is missing from the provisioning profile.
-    static let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
+    static let folder = group.isEmpty ? ownFolder : FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
+    private static var ownFolder: URL? {
+        let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Netlane", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
     static var log: URL? { folder?.appendingPathComponent("tunnel.log") }
     private static var report: URL? { folder?.appendingPathComponent("last-session.json") }
 
@@ -23,8 +29,9 @@ enum Shared {
 /// keeps in the open. An app group works as a keychain access group too.
 enum OrderStore {
     private static var item: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "Netlane",
-         kSecAttrAccount as String: "tunnel-order", kSecAttrAccessGroup as String: Shared.group]
+        var item: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "Netlane", kSecAttrAccount as String: "tunnel-order"]
+        if !Shared.group.isEmpty { item[kSecAttrAccessGroup as String] = Shared.group }
+        return item
     }
 
     static func save(_ order: TunnelOrder) throws {

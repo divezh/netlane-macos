@@ -76,16 +76,24 @@ extension Profile {
     /// The engine's TOML for the packet tunnel. iOS gives no way to tell which app a connection belongs to and
     /// runs one engine per tunnel, so there are no application rules and no routes through other servers here.
     public func tunnelConfig(transport: String) throws -> String {
+        // Kill Switch by the same rule as on the desktop: in a selective session most traffic is direct by design.
+        try phoneConfig(transport: transport, killSwitch: killSwitch && routing.mode != "selective")
+            + "[listener.tun]\nmtu_size = \(TunnelSettings.mtu)\nincluded_routes = [" + TunnelSettings.includedRoutes.map(Text.tomlQuote).joined(separator: ", ")
+            + "]\nexcluded_routes = [" + tunnelExcludedRoutes.map(Text.tomlQuote).joined(separator: ", ") + "]\n"
+    }
+    /// The same session behind a SOCKS proxy on this phone, for the test app: Apple gives a free account no tunnels.
+    /// Any app may knock on a loopback port, so the proxy asks for the session's one-time password.
+    public func localConfig(transport: String, proxy: ViaProxy) throws -> String {
+        try proxy.validate()
+        return try phoneConfig(transport: transport, killSwitch: false)
+            + "[listener.socks]\naddress = \"127.0.0.1:\(proxy.port)\"\nusername = " + Text.tomlQuote(proxy.username) + "\npassword = " + Text.tomlQuote(proxy.password) + "\n"
+    }
+    private func phoneConfig(transport: String, killSwitch: Bool) throws -> String {
         var copy = self
         copy.transport = transport
         try copy.validate()
-        let routing = try copy.routing.engineConfig(own: copy.routes)
-        // The same rule as on the desktop: in a selective session most traffic is direct by design.
-        let killSwitch = copy.killSwitch && copy.routing.mode != "selective"
         return "loglevel = \"info\"\nkillswitch_enabled = " + (killSwitch ? "true" : "false") + "\n"
-            + (copy.dnsServers.isEmpty ? "" : "dns_all_through_vpn = true\n") + routing.keys + copy.endpointConfig()
-            + "[listener.tun]\nmtu_size = \(TunnelSettings.mtu)\nincluded_routes = [" + TunnelSettings.includedRoutes.map(Text.tomlQuote).joined(separator: ", ")
-            + "]\nexcluded_routes = [" + copy.tunnelExcludedRoutes.map(Text.tomlQuote).joined(separator: ", ") + "]\n"
+            + (copy.dnsServers.isEmpty ? "" : "dns_all_through_vpn = true\n") + (try copy.routing.engineConfig(own: copy.routes)).keys + copy.endpointConfig()
     }
     public var tunnelExcludedRoutes: [String] { excluded(foreignExcluded: []) }
 

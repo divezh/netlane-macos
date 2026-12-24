@@ -7,6 +7,8 @@ import NetlaneCore
 enum Net {
     /// «Netlane/X.Y.Z (macOS)»; the iPhone app puts its own.
     static var userAgent = AppInfo.userAgent
+    /// The iPhone test app sends the requests through its own proxy; the others add nothing.
+    static var configure: (URLSessionConfiguration) -> Void = { _ in }
 
     /// No cookies, no cache, no redirects for subscriptions (a redirect could send the token elsewhere).
     private final class NoRedirect: NSObject, URLSessionTaskDelegate {
@@ -19,6 +21,7 @@ enum Net {
         configuration.timeoutIntervalForRequest = timeout; configuration.timeoutIntervalForResource = timeout * 2
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.httpAdditionalHeaders = ["User-Agent": userAgent]
+        configure(configuration)
         return URLSession(configuration: configuration, delegate: redirects ? nil : NoRedirect(), delegateQueue: nil)
     }
 

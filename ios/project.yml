@@ -98,7 +98,62 @@ targets:
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+  # The same app for a free Apple account: no extension and no entitlements, the engine runs inside the app and
+  # carries only the app's own requests (TestApp/VpnController.swift instead of App/VpnController.swift).
+  NetlaneTest:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: App
+        excludes: [VpnController.swift, Info.plist, Netlane.entitlements]
+      - TestApp
+      - Shared
+      - path: Tunnel/EngineSession.swift
+        group: Tunnel
+      - path: Tunnel/TunnelLog.swift
+        group: Tunnel
+      - path: ../Sources/Netlane/Views/Palette.swift
+        group: App/Views
+      - path: ../Sources/Netlane/Views/SpeedGraph.swift
+        group: App/Views
+      - path: ../Sources/Netlane/Services/Net.swift
+        group: App
+      - path: ../Sources/Netlane/Services/TlsPing.swift
+        group: App
+      - path: engine/dist/ENGINE-LICENSE.txt
+        buildPhase: resources
+        group: engine
+    dependencies:
+      - package: Netlane
+        product: NetlaneCore
+      - framework: engine/dist/VpnClientFramework.xcframework
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(NETLANE_BUNDLE_ID).test
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) NETLANE_TEST_APP
+    info:
+      path: TestApp/Info.plist
+      properties:
+        CFBundleDisplayName: Netlane Test
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDevelopmentRegion: ru
+        NSCameraUsageDescription: Камера нужна, чтобы считать QR-код подписки из панели.
+        UILaunchScreen:
+          UIColorName: LaunchGround
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIUserInterfaceStyle: Dark
 schemes:
+  NetlaneTest:
+    build:
+      targets:
+        NetlaneTest: all
+    run:
+      config: Debug
   NetlanePhone:
     build:
       targets:

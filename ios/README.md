@@ -4,6 +4,7 @@ VPN-клиент на том же движке TrustTunnel, что и Netlane д
 
 - `App/` — приложение на SwiftUI;
 - `Tunnel/` — расширение Packet Tunnel, сам VPN: работает и без приложения;
+- `TestApp/` — подмена VPN для тестовой сборки, см. ниже;
 - `Shared/` — связка ключей и папка App Group, общие для обоих;
 - `engine/` — сборка `VpnClientFramework.xcframework` из исходников TrustTunnel Client с нашими патчами.
 
@@ -43,6 +44,19 @@ NETLANE_BUNDLE_ID = com.example.netlane
 Xcode с автоматической подписью сам зарегистрирует идентификаторы `…` и `….tunnel`, App Group `group.…` и Network Extensions. Затем выберите iPhone и схему `NetlanePhone`.
 
 В симуляторе нет Packet Tunnel: там видны только экраны. Демо-данные: аргумент запуска `--demo connected` (`empty`, `home`, `error`, `servers`, `rules`, `settings`). CI (`.github/workflows/ios.yml`) собирает приложение без подписи и прикладывает снимки экранов.
+
+## Тестовая сборка без платного аккаунта
+
+`NetlaneTest` — то же приложение без расширения: движок работает внутри него за локальным SOCKS5 с одноразовым паролем. Через сервер идут только запросы самого Netlane и встроенный браузер, пока приложение на экране. iOS 17+.
+
+Проверяет: QR и подписку, вход на сервер, «Авто» с откатом на HTTP/2, правила, DNS, «IP VPN». Не проверяет: системный VPN, On-Demand, Kill Switch, память расширения, счётчик трафика.
+
+CI кладёт неподписанный `Netlane-Test.ipa` в артефакт `Netlane-Test`. Поставить его можно двумя способами:
+
+- Windows или Mac: [Sideloadly](https://sideloadly.io) подписывает IPA бесплатным Apple ID. Программа сторонняя и просит пароль — заведите для неё отдельный Apple ID.
+- Mac с Xcode: схема `NetlaneTest`, в `Signing & Capabilities` — своя Personal Team, в `Local.xcconfig` — свой `NETLANE_BUNDLE_ID`.
+
+На iPhone: «Настройки» → «Конфиденциальность и безопасность» → «Режим разработчика», затем «Основные» → «VPN и управление устройством» → доверять своему Apple ID. Через 7 дней подпись истекает, приложение ставят заново.
 
 ## Проверка на iPhone перед раздачей
 

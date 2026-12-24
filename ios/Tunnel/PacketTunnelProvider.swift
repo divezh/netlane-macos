@@ -4,24 +4,23 @@ import VpnClientFramework
 import NetlaneCore
 
 /// The VPN itself. iOS runs this in a process of its own with about 50 MB of memory, also without the app:
-/// after a reboot or by On-Demand. So the order comes from the keychain and «Авто» is decided here.
+/// after a reboot or by On-Demand. So the order comes from the keychain and «Авто» is decided here (EngineSession).
 final class PacketTunnelProvider: NEPacketTunnelProvider {
-    /// The engine's session states (VpnSessionState in vpn.h).
-    private enum Phase: Int { case disconnected, connecting, connected, waitingRecovery, recovering, waitingForNetwork }
-
-    /// Everything below lives on this queue; the engine calls back from its own threads.
+    /// Everything below lives on this queue.
     private let queue = DispatchQueue(label: "netlane.tunnel", qos: .userInitiated)
-    private var order: TunnelOrder?
-    private var client: VpnClient?
-    /// Grows with every dial: late events of an engine that is already stopped are told apart by it.
-    private var dial = 0
-    private var attempt = 0
-    private var deadline: DispatchWorkItem?
+    private lazy var engine = EngineSession(queue: queue, events: EngineSession.Events(
+        connected: { [unowned self] in
+            self.reasserting = false
+            self.starting?(nil); self.starting = nil
+        },
+        recovering: { [unowned self] in self.reasserting = true },
+        ended: { [unowned self] error in
+            let failure = NSError(domain: "Netlane", code: 1, userInfo: [NSLocalizedDescriptionKey: error])
+            if let starting = self.starting { self.starting = nil; starting(failure) }
+            else { self.cancelTunnelWithError(failure) }
+        }))
     /// Set until iOS has been told how the start ended.
     private var starting: ((Error?) -> Void)?
-    private var report = TunnelReport()
-    /// Bytes of the engines this session has already replaced.
-    private var before: (received: Int64, sent: Int64) = (0, 0)
     /// The address of the session's server, so that a change of rules needs no lookup.
     private var resolved: [String: String] = [:]
 
@@ -30,12 +29,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         queue.async {
             TunnelLog.start()
-            let info = Bundle.main.infoDictionary, system = ProcessInfo.processInfo.operatingSystemVersion
-            TunnelLog.write("Netlane " + (info?["CFBundleShortVersionString"] as? String ?? "?") + ", iOS \(system.majorVersion).\(system.minorVersion).\(system.patchVersion), engine " + EngineSpec.version)
             self.starting = completionHandler
-            self.report = TunnelReport()
-            self.before = (0, 0)
             self.resolved = [:]
+            self.engine.reset()
             self.begin()
         }
     }
@@ -44,10 +40,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         queue.async {
             TunnelLog.write("stop, reason \(reason.rawValue)")
             self.starting = nil
-            self.stopEngine()
-            self.report.endedAt = Date()
-            Shared.saveReport(self.report)
-            TunnelLog.flush()
+            self.engine.close()
             completionHandler()
         }
     }
@@ -56,8 +49,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         queue.async {
             switch TunnelMessage(rawValue: String(decoding: messageData, as: UTF8.self)) {
             case .report:
-                self.count()
-                completionHandler?(self.report.encoded())
+                completionHandler?(self.engine.currentReport().encoded())
             case .reload:
                 completionHandler?(nil)
                 TunnelLog.write("reload")
@@ -68,10 +60,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func sleep(completionHandler: @escaping () -> Void) {
-        queue.async { self.client?.notify_sleep(); completionHandler() }
+        queue.async { self.engine.sleep(); completionHandler() }
     }
     override func wake() {
-        queue.async { self.client?.notify_wake() }
+        queue.async { self.engine.wake() }
     }
 
     // MARK: Session
@@ -83,35 +75,32 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let host = order.profile.endpoint.host
             // Looked up before the tunnel's DNS settings are on, or while the previous engine still answers it.
             if let ip = resolved[host] ?? endpointAddresses(host).first { launch(order, ip); return }
-            guard client != nil else { throw FormatError("Адрес сервера не найден: нет сети или DNS не отвечает.") }
+            guard engine.isRunning else { throw FormatError("Адрес сервера не найден: нет сети или DNS не отвечает.") }
             // The previous engine has lost its connection and cannot answer: ask past the tunnel.
-            stopEngine()
-            let current = dial
+            engine.stop()
+            let current = engine.dial
             setTunnelNetworkSettings(nil) { _ in
                 self.queue.async {
-                    guard self.dial == current else { return }
+                    guard self.engine.dial == current else { return }
                     if let ip = endpointAddresses(host).first { self.launch(order, ip) }
-                    else { self.finish("Адрес сервера не найден: нет сети или DNS не отвечает.") }
+                    else { self.engine.finish("Адрес сервера не найден: нет сети или DNS не отвечает.") }
                 }
             }
-        } catch { finish((error as? FormatError)?.message ?? error.localizedDescription) }
+        } catch { engine.finish((error as? FormatError)?.message ?? error.localizedDescription) }
     }
 
     private func launch(_ next: TunnelOrder, _ ip: String) {
-        stopEngine()
+        engine.stop()
         reasserting = starting == nil
         resolved = [next.profile.endpoint.host: ip]
         var order = next
         order.profile.pin(to: ip)
-        self.order = order
-        report.serverId = order.serverId; report.error = nil; report.accessDenied = false
-        TunnelLog.write("server " + order.profile.hostname + " (" + ip + "), transports " + order.transports.joined(separator: ", ") + ", mode " + order.profile.routing.mode)
-        let current = dial
+        let current = engine.dial
         setTunnelNetworkSettings(settings(order.profile, server: ip)) { error in
             self.queue.async {
-                guard self.dial == current else { return }
-                if let error = error { self.finish("iOS не приняла настройки туннеля: " + error.localizedDescription) }
-                else { self.connect(0) }
+                guard self.engine.dial == current else { return }
+                if let error = error { self.engine.finish("iOS не приняла настройки туннеля: " + error.localizedDescription) }
+                else { self.engine.run(order, .tunnel(self.packetFlow)) }
             }
         }
     }
@@ -135,86 +124,5 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         settings.dnsSettings = dns
         settings.mtu = NSNumber(value: TunnelSettings.mtu)
         return settings
-    }
-
-    private func connect(_ index: Int) {
-        guard let order = order else { return }
-        attempt = index; dial += 1
-        let current = dial, transport = order.transports[index]
-        report.transport = transport; report.fellBack = index > 0
-        TunnelLog.write("connect " + transport)
-        do {
-            guard let client = VpnClient(config: try order.profile.tunnelConfig(transport: transport), connectionInfoHandler: { _ in }, stateChangeHandler: { [weak self] state in
-                self?.queue.async { self?.changed(Phase(rawValue: Int(state)), of: current) }
-            }) else { throw FormatError("Движок не принял настройки сервера.") }
-            self.client = client
-            // A network that silently drops UDP must not hold «Авто» on HTTP/3; the last transport gets more time.
-            let last = index + 1 == order.transports.count
-            let work = DispatchWorkItem { [weak self] in
-                guard let self = self, self.dial == current else { return }
-                TunnelLog.write(transport + ": no connection in time", "WARN")
-                self.next()
-            }
-            deadline = work
-            queue.asyncAfter(deadline: .now() + (last ? 40 : 15), execute: work)
-            if !client.start(packetFlow, fallIntoRecovery: false) { next() }
-        } catch { finish((error as? FormatError)?.message ?? error.localizedDescription) }
-    }
-
-    private func changed(_ phase: Phase?, of number: Int) {
-        guard number == dial, let phase = phase, let client = client else { return }
-        TunnelLog.write("state \(phase)" + (client.lastError.isEmpty ? "" : ": " + client.lastError))
-        switch phase {
-        case .connected:
-            deadline?.cancel()
-            if report.connectedAt == nil { report.connectedAt = Date() }
-            report.error = nil
-            reasserting = false
-            Shared.clearReport()
-            starting?(nil); starting = nil
-        case .disconnected:
-            if client.accessDenied { report.accessDenied = true; finish(EngineEvent.accessDeniedText) }
-            else if deadline?.isCancelled == false { next() }
-            else { finish("Соединение прервано: " + (client.lastError.isEmpty ? "движок остановился." : client.lastError)) }
-        case .waitingRecovery, .recovering, .waitingForNetwork:
-            // The engine reconnects by itself; iOS shows «Reconnecting» meanwhile.
-            if deadline?.isCancelled != false { reasserting = true }
-        case .connecting: break
-        }
-    }
-
-    /// This transport did not connect: the next one of «Авто», or the end.
-    private func next() {
-        stopEngine()
-        guard let order = order else { return }
-        if attempt + 1 < order.transports.count { connect(attempt + 1); return }
-        let tried = order.transports.map(Server.transportTitle).joined(separator: " и ")
-        finish(tried + " — соединение не установлено.")
-    }
-
-    private func finish(_ error: String) {
-        TunnelLog.write(error, "ERROR")
-        stopEngine()
-        report.error = error; report.endedAt = Date()
-        Shared.saveReport(report)
-        TunnelLog.flush()
-        let failure = NSError(domain: "Netlane", code: 1, userInfo: [NSLocalizedDescriptionKey: error])
-        if let starting = starting { self.starting = nil; starting(failure) }
-        else { cancelTunnelWithError(failure) }
-    }
-
-    private func stopEngine() {
-        dial += 1
-        deadline?.cancel(); deadline = nil
-        guard let client = client else { return }
-        self.client = nil
-        client.stop()
-        before.received += Int64(clamping: client.receivedBytes); before.sent += Int64(clamping: client.sentBytes)
-        count()
-    }
-
-    private func count() {
-        report.received = before.received + Int64(clamping: client?.receivedBytes ?? 0)
-        report.sent = before.sent + Int64(clamping: client?.sentBytes ?? 0)
     }
 }

@@ -1,8 +1,8 @@
 diff --git a/platform/apple/VpnClient/VpnClient.h b/platform/apple/VpnClient/VpnClient.h
-index 49ff9612..c2e63fc2 100644
+index 49ff9612..eb01a728 100644
 --- a/platform/apple/VpnClient/VpnClient.h
 +++ b/platform/apple/VpnClient/VpnClient.h
-@@ -11,7 +11,17 @@ typedef void (^ConnectionInfoHandler)(NSString *state);
+@@ -11,11 +11,23 @@ typedef void (^ConnectionInfoHandler)(NSString *state);
  
  @interface VpnClient : NSObject
  
@@ -21,8 +21,14 @@ index 49ff9612..c2e63fc2 100644
           connectionInfoHandler:(ConnectionInfoHandler)connectionInfoHandler
              stateChangeHandler:(StateChangeHandler)stateChangeHandler;
  - (instancetype)init NS_UNAVAILABLE;
+ - (bool)start:(NEPacketTunnelFlow *)tunnelFlow fallIntoRecovery:(BOOL)fallIntoRecovery;
++/// Netlane: starts a client whose listener is [listener.socks]. No packets pass here, so the counters stay at zero.
++- (bool)startLocalProxy;
+ - (bool)stop;
+ - (void)notify_sleep;
+ - (void)notify_wake;
 diff --git a/platform/apple/VpnClient/VpnClient.mm b/platform/apple/VpnClient/VpnClient.mm
-index e63a918c..b7f7d1e1 100644
+index e63a918c..b87bacab 100644
 --- a/platform/apple/VpnClient/VpnClient.mm
 +++ b/platform/apple/VpnClient/VpnClient.mm
 @@ -14,6 +14,8 @@
@@ -142,9 +148,19 @@ index e63a918c..b7f7d1e1 100644
      _network_monitor = nullptr;
  }
  
-@@ -275,6 +319,8 @@ static void NSData_VpnPacket_destructor(void *arg, uint8_t *) {
+@@ -274,7 +318,18 @@ static void NSData_VpnPacket_destructor(void *arg, uint8_t *) {
+     return true;
  }
  
++- (bool)startLocalProxy {
++    auto error = _native_client->connect(ag::TrustTunnelClient::AutoSetup{}, ag::TrustTunnelClient::ConnectOptions{});
++    if (error) {
++        errlog(g_logger, "Failed to connect: {}", error->pretty_str());
++        return false;
++    }
++    return true;
++}
++
  - (bool)stop {
 +    // Netlane: the monitor goes first, or it could report a network change to a client that is closing.
 +    _network_monitor->stop();

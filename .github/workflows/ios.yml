@@ -1,9 +1,9 @@
 name: ios
 
 # Builds the iPhone app on a GitHub-hosted runner: the engine framework (cached), the app for a device without a
-# signature, and simulator screenshots with made-up data. Nothing here can be installed on an iPhone: that needs
-# the owner's Apple Developer team, see ios/README.md. The simulator has no packet tunnels either, so the VPN
-# itself is only ever checked on a phone.
+# signature, the test app as an unsigned IPA, and simulator screenshots with made-up data. The real app needs the
+# owner's Apple Developer team; the test app is signed with a free Apple Account while it is being installed. See
+# ios/README.md. The simulator has no packet tunnels, so the VPN itself is only ever checked on a phone.
 
 on:
   push:
@@ -25,6 +25,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -82,6 +86,22 @@ jobs:
         run: |
           xcodebuild -project ios/Netlane.xcodeproj -scheme NetlanePhone -configuration Release \
             -destination 'generic/platform=iOS' -derivedDataPath .build/ios CODE_SIGNING_ALLOWED=NO build
+
+      - name: Test app for a free Apple Account
+        run: |
+          set -euo pipefail
+          xcodebuild -project ios/Netlane.xcodeproj -scheme NetlaneTest -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath .build/ios CODE_SIGNING_ALLOWED=NO build
+          rm -rf .build/ipa && mkdir -p .build/ipa/Payload dist
+          cp -R .build/ios/Build/Products/Release-iphoneos/NetlaneTest.app .build/ipa/Payload/
+          (cd .build/ipa && zip -qry ../../dist/Netlane-Test.ipa Payload)
+
+      - name: Upload the test app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Netlane-Test
+          path: dist/Netlane-Test.ipa
+          if-no-files-found: error
 
       - name: Simulator screenshots
         run: |
