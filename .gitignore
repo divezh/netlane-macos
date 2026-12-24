@@ -11,3 +11,10 @@ DerivedData/
 .env
 .env.*
 engine/dist/
+ios/engine/dist/
+ios/Config/Local.xcconfig
+ios/App/Info.plist
+ios/App/Netlane.entitlements
+ios/Tunnel/Info.plist
+ios/TestApp/Info.plist
+ios/Tunnel/NetlaneTunnel.entitlements

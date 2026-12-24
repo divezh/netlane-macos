@@ -1,6 +1,4 @@
 import Foundation
-import Network
-import Security
 import CryptoKit
 import NetlaneCore
 
@@ -104,7 +102,7 @@ enum Latency {
         if let ms = await icmp(endpoint.host) {
             return Result(milliseconds: ms, method: "Ping", detail: "ICMP: среднее из трёх запросов. Замер с этого Mac по текущему маршруту сети.")
         }
-        if let ms = await tls(host: endpoint.host, port: endpoint.port, name: profile.hostname) {
+        if let ms = await TlsPing.measure(host: endpoint.host, port: endpoint.port, name: profile.hostname) {
             return Result(milliseconds: ms, method: "TLS", detail: "ICMP недоступен. Показано время TCP + TLS с проверкой сертификата, а не обычный ping.")
         }
         return Result(milliseconds: nil, method: "", detail: "ICMP и TCP/TLS не ответили. Это не доказывает, что VPN недоступен: проверьте сеть и транспорт.")
@@ -132,92 +130,9 @@ enum Latency {
         guard numbers.count >= 2, let average = Double(numbers[1].trimmingCharacters(in: .whitespaces)) else { return nil }
         return max(1, Int(average.rounded()))
     }
-
-    static func tls(host: String, port: Int, name: String) async -> Int? {
-        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else { return nil }
-        let options = NWProtocolTLS.Options()
-        sec_protocol_options_set_tls_server_name(options.securityProtocolOptions, name)
-        let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: NWParameters(tls: options))
-        let started = Date()
-        return await withCheckedContinuation { (continuation: CheckedContinuation<Int?, Never>) in
-            let once = Once()
-            @Sendable func finish(_ value: Int?) {
-                guard once.first() else { return }
-                connection.cancel()
-                continuation.resume(returning: value)
-            }
-            connection.stateUpdateHandler = { state in
-                switch state {
-                case .ready: finish(max(1, Int(Date().timeIntervalSince(started) * 1000)))
-                case .failed, .cancelled: finish(nil)
-                case .waiting: finish(nil)
-                default: break
-                }
-            }
-            connection.start(queue: .global(qos: .utility))
-            DispatchQueue.global().asyncAfter(deadline: .now() + 3) { finish(nil) }
-        }
-    }
 }
 
-/// «Only the first caller wins», for callbacks that may fire more than once.
-final class Once {
-    private let lock = NSLock()
-    private var used = false
-    func first() -> Bool { lock.lock(); defer { lock.unlock() }; if used { return false }; used = true; return true }
-}
-
-/// HTTPS requests of the app: subscriptions, the public IP and the update channel.
-enum Net {
-    /// No cookies, no cache, no redirects for subscriptions (a redirect could send the token elsewhere).
-    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-            completionHandler(nil)
-        }
-    }
-    private static func makeSession(redirects: Bool, timeout: TimeInterval) -> URLSession {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = timeout; configuration.timeoutIntervalForResource = timeout * 2
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.httpAdditionalHeaders = ["User-Agent": AppInfo.userAgent]
-        return URLSession(configuration: configuration, delegate: redirects ? nil : NoRedirect(), delegateQueue: nil)
-    }
-
-    static func subscription(_ address: String) async throws -> String {
-        guard let url = URL(string: address) else { throw FormatError("Неверный адрес подписки.") }
-        var request = URLRequest(url: url)
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let session = makeSession(redirects: false, timeout: 15)
-        defer { session.finishTasksAndInvalidate() }
-        do {
-            let (data, response) = try await session.data(for: request)
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if code == 404 { throw FormatError("Подписка не найдена: ссылку перевыпустили в панели или она неверна.") }
-            if code != 200 { throw FormatError("Сервер подписки ответил \(code).") }
-            if data.count > 256 * 1024 { throw FormatError("Ответ подписки слишком большой.") }
-            return String(decoding: data, as: UTF8.self)
-        } catch let error as FormatError { throw error }
-        catch let error as URLError where error.code == .timedOut { throw FormatError("Сервер подписки не ответил за 15 секунд.") }
-        catch { throw FormatError("Сервер подписки недоступен: " + error.localizedDescription) }
-    }
-
-    static func text(_ address: String, accept: String? = nil, timeout: TimeInterval = 15) async throws -> String {
-        guard let url = URL(string: address) else { throw FormatError("Неверный адрес.") }
-        var request = URLRequest(url: url)
-        if let accept = accept { request.setValue(accept, forHTTPHeaderField: "Accept") }
-        let session = makeSession(redirects: true, timeout: timeout)
-        defer { session.finishTasksAndInvalidate() }
-        let (data, response) = try await session.data(for: request)
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if code != 200 { throw FormatError("Сервер ответил \(code).") }
-        if data.count > 2 << 20 { throw FormatError("Ответ слишком большой.") }
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    static func publicIp() async throws -> PublicIp {
-        try PublicIp.parse(try await text(PublicIp.traceUrl, timeout: 8))
-    }
-
+extension Net {
     /// Downloads a file to a temporary place and returns it with its SHA-256.
     static func download(_ address: String) async throws -> (file: URL, sha256: String) {
         guard let url = URL(string: address) else { throw FormatError("Неверный адрес архива.") }

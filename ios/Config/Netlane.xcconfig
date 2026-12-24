@@ -1,0 +1,11 @@
+// Versions and identifiers of the iPhone app. Your own team and ids go to Config/Local.xcconfig, which git ignores:
+//   DEVELOPMENT_TEAM = ABCDE12345
+//   NETLANE_BUNDLE_ID = com.example.netlane
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = 1
+
+NETLANE_BUNDLE_ID = io.github.divezh.netlane.ios
+NETLANE_APP_GROUP = group.$(NETLANE_BUNDLE_ID)
+CODE_SIGN_STYLE = Automatic
+
+#include? "Local.xcconfig"
